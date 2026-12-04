@@ -144,6 +144,17 @@ play. CPU use is negligible.
   recruiting / in a group / playing), chat.
 - In game, the host uses Create a group as usual; joiners use Select group and see only their room's group.
 
+### 4.6 Planned later: room browser, passwords, saved relays
+
+- **Room browser** (side window): the relay lists its rooms with name, host, players (n/4), open or locked, and
+  status (in lobby / playing). Same UDP port and protocol as the game traffic.
+- **Password-protected rooms**: the client sends a salted hash, never the password; the relay checks it before
+  seating. A lock for friends, not strong security (UDP is unencrypted).
+- **Saved relays**: a relay list in `settings.ini` (name + address), the project's public relay as the default
+  entry, the last one used remembered. Anyone can run a relay; the program is published with the project.
+- **Room chat**, with basic moderation for public relays (host can kick; relay operator can ban an address).
+- Relays carry no game data, ROMs or saves, and use no Nintendo names or logos.
+
 ## 5. Failure behaviour
 
 | Situation | Result |
