@@ -1,0 +1,310 @@
+From 359dce54c7f5e182ce762c622767cf8ce353baa3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 23:58:04 +0000
+Subject: [PATCH] Netplay phase 2: native WM stand-in, DataSharing lockstep,
+ relay
+
+- runtime: ntr::nitro::ipc_send_from_arm7, per-frame hook for native services
+- kq9e/netplay: WM service (lobby over the relay, beacon indications, SetEntry), DataSharing lockstep
+  (N-step latency, waits instead of skipping), UDP client with rejoin and test lag, fsr-relay program
+- hooks: PXI_SendWordByFifo, WM_Start/Step/EndDataSharing; input delay follows the session
+- docs/NETPLAY.md: phase 2 results
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/CMakeLists.txt              | 16 ++++++-
+ kq9e/config/hooks.txt            |  4 ++
+ kq9e/kq9e_hooks.cpp              | 81 ++++++++++++++++++++++++++++++++
+ runtime/include/ntr/nitro.h      |  8 ++++
+ runtime/src/nitro.cpp            | 14 ++++++
+ runtime/src/runtime.cpp          |  2 +
+ runtime/src/runtime_internal.hpp |  7 +++
+ 7 files changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/kq9e/CMakeLists.txt b/kq9e/CMakeLists.txt
+index e8afc2d..5f2b2c8 100644
+--- a/kq9e/CMakeLists.txt
++++ b/kq9e/CMakeLists.txt
+@@ -45,10 +45,22 @@ if(KQ9E_ROM)
+   endif()
+ endif()
+ 
++# Online play: the WM stand-in and the relay connection (used by the hooks), and the relay program.
++add_library(kq9e_netplay STATIC netplay/wm_net.cpp netplay/net_client.cpp)
++target_include_directories(kq9e_netplay PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/netplay ${CMAKE_SOURCE_DIR}/runtime/include)
++target_link_libraries(kq9e_netplay PUBLIC ntr_runtime)
++if(WIN32)
++  target_link_libraries(kq9e_netplay PUBLIC ws2_32)
++endif()
++add_executable(fsr-relay netplay/relay_main.cpp)
++if(WIN32)
++  target_link_libraries(fsr-relay PRIVATE ws2_32)
++endif()
++
+ # Headless test runner.
+ add_executable(kq9e-headless headless.cpp kq9e_hooks.cpp module_loader.cpp)
+ target_include_directories(kq9e-headless PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
+-target_link_libraries(kq9e-headless PRIVATE ntr_runtime ntr_common)
++target_link_libraries(kq9e-headless PRIVATE kq9e_netplay ntr_runtime ntr_common)
+ if(NOT MSVC AND NOT APPLE)
+   target_link_libraries(kq9e-headless PRIVATE "$<LINK_GROUP:RESCAN,ntr_runtime,melonds_core,melonds_net>" ${CMAKE_DL_LIBS})
+ endif()
+@@ -84,7 +96,7 @@ add_executable(FourSwordsRecomp WIN32 app.cpp app_settings.cpp setup.cpp kq9e_ho
+                ${CMAKE_SOURCE_DIR}/game/src/process.cpp ${KQ9E_ASSETS})
+ target_include_directories(FourSwordsRecomp PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src
+                            ${CMAKE_SOURCE_DIR}/game/src ${CMAKE_SOURCE_DIR}/third_party/melonDS/src)
+-target_link_libraries(FourSwordsRecomp PRIVATE ntr_recomp ntr_runtime ntr_common kq9e_imgui SDL3::SDL3-static)
++target_link_libraries(FourSwordsRecomp PRIVATE kq9e_netplay ntr_recomp ntr_runtime ntr_common kq9e_imgui SDL3::SDL3-static)
+ if(NOT MSVC AND NOT APPLE)
+   target_link_libraries(FourSwordsRecomp PRIVATE "$<LINK_GROUP:RESCAN,ntr_runtime,melonds_core,melonds_net>" ${CMAKE_DL_LIBS})
+ endif()
+diff --git a/kq9e/config/hooks.txt b/kq9e/config/hooks.txt
+index f6a22fb..b46c56a 100644
+--- a/kq9e/config/hooks.txt
++++ b/kq9e/config/hooks.txt
+@@ -35,3 +35,7 @@ main 02004798 replace kq9e_svc_LZ77UnCompReadNormalWrite8bit        # svc 0x11
+ main 02020564 instead kq9e_wm_step_datasharing  # WM_StepDataSharing
+ main 02028944 instead kq9e_link_inputs_ready    # link: buttons for frame-2 in? (KQ9E_INPUT_DELAY)
+ main 02029650 instead kq9e_link_take_inputs     # link: use buttons of frame-3 (KQ9E_INPUT_DELAY)
++main 0201a1dc instead kq9e_pxi_send_word       # PXI_SendWordByFifo (WM commands: tag 10)
++main 0201eedc before kq9e_wm_receive           # WmReceiveFifo (WM callbacks from the ARM7)
++main 020202d8 instead kq9e_wm_start_datasharing  # WM_StartDataSharing (online play: lockstep)
++main 02020518 instead kq9e_wm_end_datasharing    # WM_EndDataSharing
+diff --git a/kq9e/kq9e_hooks.cpp b/kq9e/kq9e_hooks.cpp
+index 2d449e8..c44ce2e 100644
+--- a/kq9e/kq9e_hooks.cpp
++++ b/kq9e/kq9e_hooks.cpp
+@@ -6,8 +6,10 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <string>
+ #include <vector>
+ 
++#include "netplay/wm_net.hpp"
+ #include "ntr/nitro.h"
+ #include "ntr/recomp.h"
+ 
+@@ -33,6 +35,7 @@ constexpr uint32_t kInputRing = 0x02134C90;   // u16[4][16]
+ constexpr uint32_t kPadNow = 0x0212C56C;      // u16[4]: buttons used this frame
+ constexpr uint32_t kPadTrig = 0x0212C564;     // u16[4]: newly pressed this frame
+ int input_delay() {
++    if (fsr::net::enabled()) return fsr::net::input_delay();
+     static const int d = [] {
+         const char* e = std::getenv("KQ9E_INPUT_DELAY");
+         int v = e ? std::atoi(e) : 2;
+@@ -95,6 +98,7 @@ extern "C" int kq9e_link_take_inputs(NtrCpu* c) {
+         for (uint32_t p = 0; p < 4; p++)
+             std::fprintf(log, " %04x", int32_t(frame) - d - 1 < 0 ? 0 : ntr_rd16(c, kInputRing + p * 0x20 + idx * 2) & 0x1FFF);
+         std::fprintf(log, "\n");
++        std::fflush(log);
+     }
+     for (uint32_t p = 0; p < 4; p++) {
+         // Frames before the session's first are "no buttons" (with delay 2 the first packets' history fills
+@@ -108,6 +112,54 @@ extern "C" int kq9e_link_take_inputs(NtrCpu* c) {
+     return 1;
+ }
+ 
++// ---- Netplay research: WM commands and callbacks (KQ9E_WM_TRACE=file) ----
++// ARM9 -> ARM7: PXI_SendWordByFifo(10, command block, 0) (0x0201A1DC); ARM7 -> ARM9: WmReceiveFifo(10, callback
++// block, err) (0x0201EEDC), registered for PXI tag 10.
++namespace {
++FILE* wm_trace() {
++    static FILE* f = [] {
++        const char* t = std::getenv("KQ9E_WM_TRACE");
++        return t ? std::fopen(t, "w") : nullptr;
++    }();
++    return f;
++}
++uint64_t g_wm_seq = 0;
++void wm_dump(NtrCpu* c, const char* what, uint32_t word, uint32_t block) {
++    FILE* f = wm_trace();
++    std::fprintf(f, "%llu %s %08x %08x", (unsigned long long)g_wm_seq++, what, word, block);
++    for (int i = 0; i < 48; i++) std::fprintf(f, " %08x", ntr_rd32(c, block + i * 4));
++    std::fprintf(f, "\n");
++    std::fflush(f);
++}
++}  // namespace
++
++extern "C" int kq9e_pxi_send_word(NtrCpu* c) {
++    if (c->r[0] == 10 && wm_trace()) wm_dump(c, "cmd", c->r[1], c->r[1]);
++    return fsr::net::on_pxi_send(c) ? 1 : 0;
++}
++
++extern "C" int kq9e_wm_start_datasharing(NtrCpu* c) { return fsr::net::on_ds_start(c) ? 1 : 0; }
++extern "C" int kq9e_wm_end_datasharing(NtrCpu* c) { return fsr::net::on_ds_end(c) ? 1 : 0; }
++
++extern "C" void kq9e_wm_receive(NtrCpu* c) {
++    if (c->r[0] == 10 && c->r[2] == 0 && wm_trace()) {
++        wm_dump(c, "cb", c->r[1], c->r[1]);
++        if ((ntr_rd32(c, c->r[1]) & 0xFFFF) == 0x26 && ntr_rd16(c, c->r[1] + 8) == 5)
++            wm_dump(c, "bss", 0, ntr_rd32(c, c->r[1] + 0x10));
++        // WMStatus (address given in the ENABLE command): the words that changed since the last callback.
++        static uint32_t prev[0x900 / 4];
++        constexpr uint32_t kStatus = 0x021CC860;
++        FILE* f = wm_trace();
++        std::fprintf(f, "  status");
++        for (uint32_t i = 0; i < 0x900 / 4; i++) {
++            const uint32_t v = ntr_rd32(c, kStatus + i * 4);
++            if (v != prev[i]) std::fprintf(f, " %03x=%08x", i * 4, v);
++            prev[i] = v;
++        }
++        std::fprintf(f, "\n");
++    }
++}
++
+ // ---- Netplay research: WM_StepDataSharing with extra latency ----
+ // KQ9E_DS_EXTRA=L delays every data set the game receives by L more steps (on top of the hardware's 2), the same
+ // on every console, to test how the game copes with a longer DataSharing latency.
+@@ -122,6 +174,7 @@ uint64_t g_steps = 0;
+ }  // namespace
+ 
+ extern "C" int kq9e_wm_step_datasharing(NtrCpu* c) {
++    if (fsr::net::on_ds_step(c)) return 1;
+     if (g_in_step) return 0;  // the original, called from below
+     if (g_extra < 0) {
+         const char* e = std::getenv("KQ9E_DS_EXTRA");
+@@ -198,6 +251,30 @@ extern "C" void kq9e_svc_LZ77UnCompReadNormalWrite8bit(NtrCpu* c) { ntr_swi(c, 0
+ namespace kq9e {
+ 
+ void* find_hook(const char* name) {
++    // Online play from the environment (testing): KQ9E_NET=host:port/room/name, KQ9E_NET_DELAY=steps.
++    static const bool net_from_env = [] {
++        const char* e = std::getenv("KQ9E_NET");
++        if (!e) return false;
++        fsr::net::NetConfig cfg;
++        std::string v = e;
++        const size_t slash = v.find('/');
++        std::string hp = v.substr(0, slash);
++        if (const size_t colon = hp.rfind(':'); colon != std::string::npos) {
++            cfg.relay_port = uint16_t(std::atoi(hp.c_str() + colon + 1));
++            hp.resize(colon);
++        }
++        cfg.relay_host = hp;
++        if (slash != std::string::npos) {
++            std::string rest = v.substr(slash + 1);
++            const size_t s2 = rest.find('/');
++            cfg.room = rest.substr(0, s2);
++            if (s2 != std::string::npos) cfg.name = rest.substr(s2 + 1);
++        }
++        if (const char* d = std::getenv("KQ9E_NET_DELAY")) cfg.delay = std::atoi(d);
++        fsr::net::enable(cfg);
++        return true;
++    }();
++    (void)net_from_env;
+     struct Hook {
+         const char* name;
+         void* fn;
+@@ -207,6 +284,10 @@ void* find_hook(const char* name) {
+         {"kq9e_wm_step_datasharing", reinterpret_cast<void*>(&kq9e_wm_step_datasharing)},
+         {"kq9e_link_inputs_ready", reinterpret_cast<void*>(&kq9e_link_inputs_ready)},
+         {"kq9e_link_take_inputs", reinterpret_cast<void*>(&kq9e_link_take_inputs)},
++        {"kq9e_pxi_send_word", reinterpret_cast<void*>(&kq9e_pxi_send_word)},
++        {"kq9e_wm_start_datasharing", reinterpret_cast<void*>(&kq9e_wm_start_datasharing)},
++        {"kq9e_wm_end_datasharing", reinterpret_cast<void*>(&kq9e_wm_end_datasharing)},
++        {"kq9e_wm_receive", reinterpret_cast<void*>(&kq9e_wm_receive)},
+         {"ntr_nitro_save_context", reinterpret_cast<void*>(&ntr_nitro_save_context)},
+         {"ntr_nitro_load_context", reinterpret_cast<void*>(&ntr_nitro_load_context)},
+         {"ntr_nitro_init_context", reinterpret_cast<void*>(&ntr_nitro_init_context)},
+diff --git a/runtime/include/ntr/nitro.h b/runtime/include/ntr/nitro.h
+index d51d034..f16138a 100644
+--- a/runtime/include/ntr/nitro.h
++++ b/runtime/include/ntr/nitro.h
+@@ -29,6 +29,14 @@ void irq_handler(NtrCpu* c, uint32_t irq_table, uint32_t thread_switch);
+    backup read, write or verify, done on the save memory at once. Returns false (nothing done) for any other request,
+    which then has to run as usual. */
+ bool card_backup_request(NtrCpu* c, uint32_t common);
++
++/* Sends a word to the ARM9 as if the ARM7 had written it to its IPC send FIFO (0x04000188): PXI messages from a
++   native stand-in for an ARM7 service. False if the FIFO is off or full. */
++bool ipc_send_from_arm7(NtrCpu* c, uint32_t word);
++
++/* A function the runtime calls once per emulated frame (at the end of the frame, before the host sees it), on the
++   emulation thread; null to remove. For native services that need a clock. */
++void set_frame_hook(void (*hook)(NtrCpu* c));
+ }  // namespace ntr::nitro
+ #endif
+ 
+diff --git a/runtime/src/nitro.cpp b/runtime/src/nitro.cpp
+index ec20e88..c95d5d7 100644
+--- a/runtime/src/nitro.cpp
++++ b/runtime/src/nitro.cpp
+@@ -11,6 +11,8 @@ using namespace ntr;
+ 
+ namespace {
+ 
++void (*g_frame_hook)(NtrCpu*) = nullptr;
++
+ constexpr u32 kCtxCpsr = 0x00, kCtxR0 = 0x04, kCtxPcPlus4 = 0x40, kCtxSpSvc = 0x44, kCtxCp = 0x48;
+ 
+ // CP_SaveContext: divider and square-root unit state.
+@@ -33,6 +35,12 @@ void cp_restore(NtrCpu* c, u32 cp) {
+ 
+ }  // namespace
+ 
++namespace ntr::nitro {
++void run_frame_hook(NtrCpu* c) {
++    if (g_frame_hook) g_frame_hook(c);
++}
++}  // namespace ntr::nitro
++
+ extern "C" {
+ 
+ // BOOL OS_SaveContext(OSContext* context): returns 0 now, and "returns 1" when the context is loaded again.
+@@ -170,4 +178,10 @@ void irq_handler(NtrCpu* c, uint32_t irq_table, uint32_t thread_switch) {
+     r.call(thread_switch);
+ }
+ 
++bool ipc_send_from_arm7(NtrCpu* c, u32 word) {
++    return rt(c).nds->arm7_ipc_send(word);
++}
++
++void set_frame_hook(void (*hook)(NtrCpu* c)) { g_frame_hook = hook; }
++
+ }  // namespace ntr::nitro
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index 6efec64..042a264 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -23,6 +23,7 @@
+ #include "SPU.h"
+ #include "gx_hook.hpp"
+ #include "local_wireless.hpp"
++#include "ntr/nitro.h"
+ #include "ntr/hash.hpp"
+ #include "ntr/rom.hpp"
+ #include "runtime_internal.hpp"
+@@ -451,6 +452,7 @@ void RuntimeImpl::end_frame() {
+         const std::vector<uint8_t> save = vnand::take_save();
+         host.on_save(save.data(), save.size());
+     }
++    nitro::run_frame_hook(&cpu);
+     if (!host.on_frame(frame)) {
+         quit_ = true;
+         fiber_switch(fibers_[current_fiber_].fiber, root_fiber_);
+diff --git a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+index bf5224d..c85beb6 100644
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -40,6 +40,12 @@ public:
+     void run_system(u64 ts) { RunSystem(ts); }
+     u64 next_target() { return NextTarget(); }
+     melonDS::DMA& dma(int i) { return DMAs[i]; }
++    // A word from the ARM7's IPC send FIFO to the ARM9 (see ntr::nitro::ipc_send_from_arm7).
++    bool arm7_ipc_send(u32 word) {
++        if (!(IPCFIFOCnt7 & 0x8000) || IPCFIFO7.IsFull()) return false;
++        ARM7IOWrite32(0x04000188, word);
++        return true;
++    }
+ };
+ 
+ struct GuestFiber {
+@@ -207,6 +213,7 @@ private:
+     u64 perf_steps_mark_ = 0, perf_calls_mark_ = 0;
+ };
+ 
++namespace nitro { void run_frame_hook(NtrCpu* c); }
+ inline RuntimeImpl& rt(NtrCpu* c) { return *static_cast<RuntimeImpl*>(c->runtime); }
+ 
+ }  // namespace ntr

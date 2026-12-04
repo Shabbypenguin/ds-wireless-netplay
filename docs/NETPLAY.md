@@ -1,6 +1,6 @@
 # Four Swords Recomp: online play design
 
-Status: design; phase 1 (research) done. Covers 2–4 players over the internet, each running their own copy of the game,
+Status: phase 1 (research) and phase 2 (WM stand-in, lockstep, relay) working in tests; UI not started. Covers 2–4 players over the internet, each running their own copy of the game,
 connected through a small relay server. Nothing here needs players to share ROMs, saves or game data.
 
 ## 1. Goal
@@ -207,3 +207,30 @@ Saves are never touched by netplay beyond what the game itself writes.
 
 - Join codes vs also allowing direct IP / LAN without the relay (easy to add later on the same protocol).
 - Chat: text only, or skip at first.
+
+## 9. Phase 2 results: the WM stand-in and the relay
+
+Built (`kq9e/netplay/`):
+
+- `wm_net.cpp`: answers the game's tag-10 WM commands instead of the emulated ARM7 (hook on PXI_SendWordByFifo,
+  0x0201A1DC), delivering callbacks through the ARM7's IPC FIFO with the busy-flag handshake
+  (`ntr::nitro::ipc_send_from_arm7`), and keeps the WM status block the way a recorded real session does. Lobby:
+  parents announce themselves (and their game info) through the relay; a scan lists them; connect is answered by
+  the parent, which gives the child its AID and the step its data counts from. Children get BEACON_RECV
+  indications with the parent's current game info every ~200 ms (the game keeps its group state there; without
+  them a third player never leaves the joining scene). WM_SetEntry closes the group to new players.
+- DataSharing (Start/Step/End) is the lockstep: sets carry aidBitmap = the session's (0xF) and receivedBitmap =
+  who was in the group at that step, laid out as WM_GetSharedDataAddress expects. A missing set is waited for (up
+  to a second per call) instead of skipped: the game ends a session after about a second of steps without data.
+- `net_client.cpp`: UDP to the relay, rooms, rejoin after 8 s of silence. Test-only `FSR_NET_LAG_MS=a,j`.
+- `relay_main.cpp` (`fsr-relay`): rooms of up to 4 seats, forwards packets, IPv6 dual-stack or IPv4.
+- Enabled for testing with `KQ9E_NET=host:port/room/name` and `KQ9E_NET_DELAY=N`.
+
+Tests (headless copies on one Linux machine, scripted buttons, emulated wireless link off):
+
+| Players | Delay | Added lag | Result |
+|---|---|---|---|
+| 2 | 2 | none | Lobby, colors, stage select, Chambers of Insight |
+| 2 | 8 | none | Same, plus 3,333 link frames (2,519 with both moving): **identical buttons on both consoles every frame**, full speed |
+| 2 | 8 | 50 ms ±15 ms per packet | Identical every frame (3,128 frames), full speed |
+| 2 | 2 | 50 ms ±15 ms | No disconnect: the game slows down (each step waits) and keeps going |
