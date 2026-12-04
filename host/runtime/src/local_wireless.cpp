@@ -12,6 +12,17 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <ctime>
 #endif
 
 #include "runtime_internal.hpp"
@@ -257,15 +268,90 @@ void LocalWireless::reset(int sem) {
     }
 }
 
-#else  // not yet on other platforms: no link
+#else  // POSIX: shared memory object + named semaphores (the lock is a semaphore of count 1)
 
-bool LocalWireless::open() { return false; }
-LocalWireless::~LocalWireless() = default;
-void LocalWireless::lock() {}
-void LocalWireless::unlock() {}
-bool LocalWireless::wait(int, int) { return false; }
-void LocalWireless::post(int) {}
-void LocalWireless::reset(int) {}
+namespace {
+const char* const kName = "/ntr-recomp-wireless-1";
+bool process_alive(uint32_t pid) { return pid != 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM); }
+sem_t* sem(void* p) { return static_cast<sem_t*>(p); }
+}  // namespace
+
+bool LocalWireless::open() {
+    if (std::getenv("NTR_NO_LOCAL_WIRELESS")) return false;
+    const int fd = ::shm_open(kName, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || (st.st_size < off_t(sizeof(Shared)) && ::ftruncate(fd, sizeof(Shared)) != 0)) {
+        ::close(fd);
+        return false;
+    }
+    void* m = ::mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (m == MAP_FAILED) return false;
+    shared_ = static_cast<Shared*>(m);
+    char name[96];
+    std::snprintf(name, sizeof name, "%s-lock", kName);
+    sem_t* l = ::sem_open(name, O_CREAT, 0600, 1);
+    if (l == SEM_FAILED) return false;
+    mutex_ = l;
+    for (int i = 0; i < 32; i++) {
+        std::snprintf(name, sizeof name, "%s-sem-%d", kName, i);
+        sem_t* s = ::sem_open(name, O_CREAT, 0600, 0);
+        if (s == SEM_FAILED) return false;
+        sems_[i] = s;
+    }
+    lock();
+    for (int i = 0; i < 16; i++)
+        if ((shared_->claimed & (1u << i)) && !process_alive(shared_->pid[i])) {
+            shared_->claimed &= ~(1u << i);
+            shared_->connected &= ~(1u << i);
+        }
+    for (int i = 0; i < 16 && slot_ < 0; i++)
+        if (!(shared_->claimed & (1u << i))) {
+            slot_ = i;
+            shared_->claimed |= 1u << i;
+            shared_->pid[i] = uint32_t(::getpid());
+        }
+    const uint32_t others = shared_->claimed & ~(slot_ >= 0 ? 1u << slot_ : 0u);
+    unlock();
+    if (slot_ >= 0) log("wireless: instance %d on this PC (others running: %04x)\n", slot_, others);
+    return slot_ >= 0;
+}
+
+LocalWireless::~LocalWireless() {
+    if (shared_ && slot_ >= 0 && mutex_) {
+        lock();
+        shared_->claimed &= ~(1u << slot_);
+        shared_->connected &= ~(1u << slot_);
+        unlock();
+    }
+    for (void* s : sems_)
+        if (s) ::sem_close(sem(s));
+    if (mutex_) ::sem_close(sem(mutex_));
+    if (shared_) ::munmap(shared_, sizeof(Shared));
+}
+
+void LocalWireless::lock() {
+    while (::sem_wait(sem(mutex_)) != 0 && errno == EINTR) {
+    }
+}
+void LocalWireless::unlock() { ::sem_post(sem(mutex_)); }
+bool LocalWireless::wait(int s, int timeout_ms) {
+    timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += long(timeout_ms % 1000) * 1000000L;
+    ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    while (true) {
+        if (::sem_timedwait(sem(sems_[s]), &ts) == 0) return true;
+        if (errno != EINTR) return false;
+    }
+}
+void LocalWireless::post(int s) { ::sem_post(sem(sems_[s])); }
+void LocalWireless::reset(int s) {
+    while (::sem_trywait(sem(sems_[s])) == 0) {
+    }
+}
 
 #endif
 

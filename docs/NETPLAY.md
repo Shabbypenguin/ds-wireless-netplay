@@ -1,6 +1,6 @@
 # Four Swords Recomp: online play design
 
-Status: design, not started. Covers 2–4 players over the internet, each running their own copy of the game,
+Status: design; phase 1 (research) done. Covers 2–4 players over the internet, each running their own copy of the game,
 connected through a small relay server. Nothing here needs players to share ROMs, saves or game data.
 
 ## 1. Goal
@@ -67,23 +67,37 @@ Sequences recorded from a real two-console session:
 - DataSharing starts right after the host's StartMP, **before anyone joins**: the Recruit Friends screen itself
   runs on it. So the lockstep must handle players joining and leaving mid-stream.
 
-### The 2-step rule (main risk)
+### The input delay (phase 1 result: solved)
 
-The game assumes DataSharing data arrives **exactly 2 steps** after it was sent (the real hardware's "double mode"
-latency). The stage-start handshake aligns a 48-frame phase counter on that assumption; with 3 or 4 steps the joiner
-falls behind, sees the host leave the phase early, aborts, and the link check ends the session.
+The game is an input lockstep. Each 56-byte DataSharing payload carries the sender's buttons for the current frame
+and the 4 before it, plus the scene code and the link frame number. Every console keeps a 16-frame ring of every
+player's buttons (0x02134C90, 0x20 bytes per player, 0xC000 = "none yet"), and:
 
-So the lockstep must show the game a 2-step latency. When the network is slower, the game has to wait:
+- 0x02028944 checks that every player's entry for frame − 2 is in (else link mode 2 = wait);
+- 0x02029650 uses the entries for frame − 3 (buttons held / newly pressed, 0x0212C56C / 0x0212C564);
+- 0x0202903c writes the local player's buttons into its own ring and the payload; 0x02028894 stores received ones.
 
-- Waiting budget: 2 steps ≈ 33 ms one-way between the two slowest players (through the relay).
-- Beyond that every step waits, and the game slows to about `2 / one-way latency` steps per second.
-  60 ms one-way → ~33 steps/s (about half speed).
+That is an input delay of 2 frames, equal to the hardware's DataSharing latency. With more latency, the check at
+0x02028944 only notices 0xC000 (the start of a session), not old entries from 16 frames earlier, so consoles use
+different buttons and drift apart; at the stage-start handshake that ends in "communication error". This was
+reproduced with two copies on one PC (local wireless) and 2 extra steps of DataSharing latency.
 
-Friends spread across the country are often 30–80 ms apart through a central server, so **this rule decides whether
-online play is fun**. Phase 1 is a spike on it (section 7): find where the game builds in the 2-step assumption and
-make it follow the real delay. If that works, the delay can be picked from the measured ping (for example 4–6
-steps) and the game runs at full speed with ~100 ms of input delay, which is fine for this game. If it does not,
-the fallback is full speed for close players and slowdown for far ones.
+Fix (hooks `kq9e_link_inputs_ready` / `kq9e_link_take_inputs`, `KQ9E_INPUT_DELAY=D`): check frame − D and use
+frame − D − 1, and treat frames before the session's first as "no buttons". Results, two copies, scripted play:
+
+| DataSharing latency | Input delay | Result |
+|---|---|---|
+| 2 (hardware) | 2 (original) | stage reached, in sync |
+| 4 | 2 (original) | "communication error" at stage start |
+| 4 | 4 | stage reached |
+| 8 (~133 ms one way) | 8 | stage reached; 3,016 link frames, 2,457 with movement, **identical buttons used on both consoles every frame**; link frame advanced every step (full speed, no waiting) |
+
+So the delay can follow the measured ping: the lockstep delivers step *k*'s set at step *k + N* on every console
+(waiting when the network is late, so the game never sees a missing set), and the game's input delay is set to
+*N*. Up to 12 frames (200 ms one way) fits the 16-frame ring. The cost is input lag of N frames for everyone,
+which this game tolerates well; N is fixed for a session.
+
+Not yet tested: 3–4 players, and joining/leaving at higher delays beyond the one join in these runs.
 
 ## 4. Components
 
@@ -104,11 +118,13 @@ the fallback is full speed for close players and slowdown for far ones.
 
 - Replaces `WM_StartDataSharing`, `WM_StepDataSharing`, `WM_EndDataSharing` via `kq9e/config/hooks.txt`.
 - Step numbers are set by the host. Each player sends its 56 bytes for step *k*; Step returns the full set for
-  step *k − 2* (see 3), laid out the way `WM_GetSharedDataAddress` expects.
+  step *k − N* (see 3), laid out the way `WM_GetSharedDataAddress` expects.
 - Roster changes are part of the step stream: the host declares "seat N in from step K / out from step K", so all
   copies agree on who was present in every step. A departed seat's data is filled the same way on every copy.
-- If a step's set is not complete, Step waits (the emulator pauses) up to 250 ms, then returns "no data yet" and
-  the game retries next frame. The app shows "Waiting for P2…" when that lasts.
+- The latency in steps, N, is chosen when the session starts from the measured ping (max one-way between any two
+  players through the relay, in frames, plus a margin), 2 ≤ N ≤ 12, and the game's input delay is set to N.
+- If a step's set is not complete, Step waits (the emulator pauses) instead of returning without data, so the game
+  always sees exactly N steps of latency. The app shows "Waiting for P2…" when that lasts.
 - **Desync check**: every 60 steps each copy sends a hash of a few game-state values (scene, player positions,
   rupees, RNG). A mismatch is logged and shown; it should never happen, so this exists to catch bugs.
 
@@ -180,7 +196,7 @@ Saves are never touched by netplay beyond what the game itself writes.
 
 | Phase | Work | Done when |
 |---|---|---|
-| 1. Spike | Pick the WM hook point in the recompiled build; find the 2-step assumption in the handshake and test larger delays | We know if delay > 2 is possible |
+| 1. Spike (done) | Local wireless on Linux; DataSharing hook; input delay found and made configurable | Delay > 2 works: tested to 8 |
 | 2. Lockstep + WM service, local | WM service, DataSharing lockstep, in-process loopback transport | Two copies on one PC reach a stage together |
 | 3. Relay + client | Relay server, UDP client, rooms, codes, version check | Two copies through a relay on the same machine |
 | 4. UI | Host/Join, room panel, waiting indicator, chat | Playable without command-line flags |
@@ -189,6 +205,5 @@ Saves are never touched by netplay beyond what the game itself writes.
 
 ## 8. Open questions
 
-- Whether delay > 2 is possible (phase 1). Everything else is known work.
 - Join codes vs also allowing direct IP / LAN without the relay (easy to add later on the same protocol).
 - Chat: text only, or skip at first.
