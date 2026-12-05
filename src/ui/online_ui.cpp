@@ -362,21 +362,12 @@ void OnlineWindow::draw_room() {
         ImGui::SetTooltip("Set automatically from everyone's ping when the group is made. Each button press takes\n"
                           "this long to show up, for everyone alike; if the network gets slower than this, the game\n"
                           "slows down rather than breaking.");
-    if (net::rollback_available()) {
-        bool rb = settings_.rollback;
-        if (ImGui::Checkbox("Rollback", &rb)) {
-            settings_.rollback = rb;
-            net::set_rollback(rb);
-            save_();
-        }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Your buttons respond at once (the game's own 2-frame delay); the others' are guessed until\n"
-                              "they arrive and the game corrects itself when a guess was wrong. Used when every player\n"
-                              "in the room has it on; otherwise the input delay above is used.");
-        if (net::rollback_active()) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(on for this group)");
-        }
+    if (playing && net::rollback_active()) {
+        ImGui::TextDisabled("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
+    } else if (!playing && net::rollback_for_new_group()) {
+        ImGui::TextDisabled("Rollback for a new group: every player here has it.");
+    } else if (net::rollback_too_slow()) {
+        ImGui::TextDisabled("Rollback is off: this PC could not keep up with it.");
     }
     if (!playing)
         ImGui::TextDisabled("Start the game's multiplayer: one player chooses Create a group, the others Join a group.");

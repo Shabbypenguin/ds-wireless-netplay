@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <memory>
@@ -166,11 +167,19 @@ public:
     uint32_t rb_target = UINT32_MAX;          // earliest set whose guess turned out wrong
     static constexpr uint32_t kRbWindow = 8;  // steps guessed ahead at most (then hold)
     bool rb_disabled = false;                 // turned off for this group (a replay did not match)
+    // This PC cannot keep up with saving every frame and re-running after wrong guesses: rollback off for the rest of
+    // the session (told to the others, so the next group uses the normal delay). Pending: no new guesses are made
+    // until the ones still open are settled, then it switches off (switching with open guesses would desync).
+    bool rb_too_slow = false, rb_slow_pending = false;
+    bool rb_off_pending = false;  // the setting was turned off while guesses were open: same, then rb_pref = false
+    double rb_save_ema_ms = 0;
+    uint64_t rb_saves = 0;
+    std::deque<uint64_t> rb_slow_episodes;    // when re-runs took too long (ms), the last 10 s
     uint64_t rb_rollbacks = 0, rb_frames_rerun = 0, rb_guessed = 0, rb_held = 0, rb_revised = 0;
     uint64_t hash_checks = 0, hash_mismatches = 0;
 
     bool rb_mode() const {
-        return rb_pref && rb_capable && !rb_disabled && wm_online && ds_running && ds_step_known && ds_delay == 2 &&
+        return rb_pref && rb_capable && !rb_disabled && !rb_too_slow && wm_online && ds_running && ds_step_known && ds_delay == 2 &&
                !dead && (parent || connected);
     }
 
@@ -365,7 +374,7 @@ public:
     // kPaths); the worst pair sets the delay.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
-        if (rb_pref && rb_capable) {  // rollback hides the latency, if every player in the room can do it
+        if (rb_pref && rb_capable && !rb_too_slow) {  // rollback hides the latency, if every player in the room can do it
             bool all = true;
             for (int s = 0; s < kMaxSeats; s++)
                 if (s != net.seat() && (net.seat_mask() & (1u << s))) {
@@ -413,7 +422,7 @@ public:
         Writer w;
         w.u8(kPaths);
         for (int s = 0; s < kMaxSeats; s++) w.u16(net.direct_rtt(s) >= 0 ? uint16_t(net.direct_rtt(s)) : 0xFFFF);
-        w.u8(rb_pref && rb_capable ? 1 : 0);  // flags: bit 0 rollback
+        w.u8(rb_pref && rb_capable && !rb_too_slow ? 1 : 0);  // flags: bit 0 rollback
         net.send(w.b);
     }
     void on_paths(int seat, Reader& r) {
@@ -448,6 +457,10 @@ public:
         preds.clear();
         rb_target = UINT32_MAX;
         rb_disabled = false;
+        if (rb_slow_pending) rb_too_slow = true;  // the group ended first: nothing open any more
+        if (rb_off_pending) rb_pref = false;
+        rb_slow_pending = rb_off_pending = false;
+        rb_slow_episodes.clear();
         desync_strikes.clear();
         desync_warned = false;
     }
@@ -1005,6 +1018,50 @@ public:
         }
     }
 
+    // ---- rollback: is this PC fast enough? ----
+    static double slow_scale() {  // testing: FSR_RB_SLOW=0.01 makes the limits 100 times smaller
+        static const double v = [] {
+            const char* e = std::getenv("FSR_RB_SLOW");
+            return e ? std::max(0.0001, std::atof(e)) : 1.0;
+        }();
+        return v;
+    }
+    void rb_note_save(double ms) {
+        rb_saves++;
+        rb_save_ema_ms = rb_saves == 1 ? ms : rb_save_ema_ms * 0.98 + ms * 0.02;
+        // Saving runs every frame: past half a frame on average, there is no room left for the game itself.
+        if (rb_saves > 240 && rb_save_ema_ms > 8.0 * slow_scale()) rb_slow("saving the game every frame takes too long");
+    }
+    void rb_note_episode(double ms) {  // a rollback, from loading the state to the end of re-running
+        // The audio queue covers about 3 frames; a rollback taking longer than 4 frames is heard and seen.
+        if (ms <= 4 * 1000.0 / 60 * slow_scale()) return;
+        const uint64_t t = now_ms();
+        rb_slow_episodes.push_back(t);
+        while (!rb_slow_episodes.empty() && t - rb_slow_episodes.front() > 10000) rb_slow_episodes.pop_front();
+        if (rb_slow_episodes.size() >= 3) rb_slow("re-running frames after wrong guesses takes too long");
+    }
+    void rb_slow(const char* why) {
+        if (rb_too_slow || rb_slow_pending) return;
+        rb_slow_pending = true;
+        log("rollback: this PC is too slow (%s, saving %.1f ms): turning rollback off\n", why, rb_save_ema_ms);
+    }
+    void rb_settle() {  // no guesses open any more: switch off now
+        if ((!rb_slow_pending && !rb_off_pending) || !preds.empty() || rb_target != UINT32_MAX) return;
+        if (rb_off_pending) {
+            rb_off_pending = false;
+            rb_pref = false;
+            paths_sent_ms = 0;
+            send_paths();
+        }
+        if (!rb_slow_pending) return;
+        rb_slow_pending = false;
+        rb_too_slow = true;
+        log("rollback: off now (no guesses open, %llu steps guessed so far)\n", (unsigned long long)rb_guessed);
+        paths_sent_ms = 0;
+        send_paths();
+        send_chat("(rollback turned off on my PC: too slow to re-run frames. The next group uses the normal delay)");
+    }
+
     // ---- chat ----
     void add_chat(const std::string& who, const std::string& text, bool system) {
         chat.push_back({who, text, system});
@@ -1020,6 +1077,7 @@ public:
         for (char& ch : text)
             if (uint8_t(ch) < 0x20) ch = ' ';
         add_chat(seat_name(seat), text, false);
+        log("chat from %s: %s\n", seat_name(seat).c_str(), text.c_str());
     }
 
     void send_chat(const std::string& text) {
@@ -1045,7 +1103,7 @@ public:
         const uint16_t have = it != steps.end() ? it->second.present : 0;
         const uint16_t missing = uint16_t(need & ~have);
         Pred g;
-        if (missing && rb_mode() && guess_set(uint32_t(j), missing, g)) return 0;  // rollback: run on a guess
+        if (missing && rb_mode() && !rb_slow_pending && !rb_off_pending && guess_set(uint32_t(j), missing, g)) return 0;  // rollback: run on a guess
         if (missing && rb_mode()) rb_debug(uint32_t(j), missing);
         return missing;
     }
@@ -1646,6 +1704,10 @@ ntr::Runtime* g_rt = nullptr;
 std::array<RbSlot, 16> g_ring;
 bool g_rerun = false;
 uint32_t g_rerun_until = 0;
+uint64_t g_episode_us = 0;  // when the current rollback started
+static uint64_t now_us() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 }  // namespace
 
 void rollback_attach(ntr::Runtime* rt) {
@@ -1653,7 +1715,20 @@ void rollback_attach(ntr::Runtime* rt) {
     svc().rb_capable = rt && rt->states_supported();
     if (svc().rb_capable) rt->set_state_window(int(g_ring.size()) + 2);
 }
-void set_rollback(bool on) { svc().rb_pref = on; }
+void set_rollback(bool on) {
+    Service& s = svc();
+    if (on) {
+        s.rb_pref = true;
+        s.rb_off_pending = false;
+    } else if (s.rb_mode()) {
+        s.rb_off_pending = true;  // guesses may be open: stop guessing, switch off once they are settled
+    } else {
+        s.rb_pref = false;
+    }
+    s.paths_sent_ms = 0;
+}
+bool rollback_for_new_group() { return svc().auto_delay() == 2 && svc().rb_pref && svc().rb_capable && !svc().rb_too_slow; }
+bool rollback_too_slow() { return svc().rb_too_slow; }
 bool rollback_available() { return svc().rb_capable; }
 bool rollback_active() { return svc().rb_mode(); }
 bool rollback_rerunning() { return g_rerun && svc().rb_mode(); }
@@ -1679,7 +1754,11 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
         return false;
     }
     const uint32_t next = s.ds_step;  // the step the next frame calls
-    if (g_rerun && next >= g_rerun_until) g_rerun = false;
+    if (g_rerun && next >= g_rerun_until) {
+        g_rerun = false;
+        s.rb_note_episode(double(now_us() - g_episode_us) / 1000.0);
+    }
+    if (!g_rerun) s.rb_settle();
     RbSlot& slot = g_ring[next % g_ring.size()];
     RbInput in = live;
     if (g_rerun) {  // the input this frame had the first time
@@ -1693,7 +1772,10 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
         if (back.used && back.step == k && k < next) {
             s.preds.erase(s.preds.lower_bound(s.rb_target), s.preds.end());
             s.rb_target = UINT32_MAX;
-            if (!g_rerun) g_rerun_until = next;
+            if (!g_rerun) {
+                g_rerun_until = next;
+                g_episode_us = now_us();
+            }
             g_rerun = true;
             s.rb_rollbacks++;
             s.rb_frames_rerun += next - k;
@@ -1712,12 +1794,14 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     slot.in = in;
     s.rb_save(slot.snap);
     if (!slot.st) slot.st = g_rt->new_state();
+    const uint64_t save_us = now_us();
     if (g_rt->save_state(*slot.st)) {  // back here from a rollback
         s.rb_load(slot.snap);
         host_frame = slot.host_frame;
         g_rerun = true;
         return true;
     }
+    s.rb_note_save(double(now_us() - save_us) / 1000.0);
     return g_rerun;
 }
 
