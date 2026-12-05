@@ -1,0 +1,76 @@
+From 122e24ea2cb6d2b889de2032a8ff47ba10a48b9c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:46:30 +0000
+Subject: [PATCH] Rollback R2: guessing, rollback and re-run in the netplay
+ layer
+
+During play (payload link state 0x50, "in play" byte set, link frame
+advancing) a step whose data has not come runs on guessed payloads
+(same buttons, history shifted, frame + 1; up to 8 steps ahead). Real
+data that differs from a guess sets a rollback target; the frame driver
+(rollback_point, shared by the app and headless) keeps a ring of
+machine states + this layer's snapshot + each frame's input, loads the
+state before that step and re-runs with the recorded input. A
+console's own payload that comes out differently on a re-run (state
+around the start/end of play) is revised and resent; others roll back
+to it if they used the old one. Desync checks only on final frames.
+Rollback groups use delay 2 when every player can (kPaths flag).
+
+Headless, 2 players, 50 +-15 ms lag: ~1400 steps on guesses, 27
+rollbacks, 27 desync checks, 0 differ.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/headless.cpp | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index 9360438..982ee1c 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -137,12 +137,21 @@ public:
+         }
+     }
+ 
++    fsr::net::RbInput live;  // the script's input now (rollback records it per frame)
++
+     bool on_frame(const ntr::Frame& f) override {
+         ++frame;
++        live.pressed = 0;
+         if (auto it = script.find(frame); it != script.end() && rt) {
+-            rt->set_buttons(it->second.keys, it->second.keys);
+-            if (it->second.touch) rt->touch(it->second.tx, it->second.ty);
+-            else rt->release_touch();
++            live.held = it->second.keys;
++            live.pressed = it->second.keys;
++            live.tx = it->second.touch ? it->second.tx : -1;
++            live.ty = it->second.ty;
++            if (!fsr::net::rollback_rerunning()) {  // (re-running: the recorded input instead, see rollback_point)
++                rt->set_buttons(it->second.keys, it->second.keys);
++                if (it->second.touch) rt->touch(it->second.tx, it->second.ty);
++                else rt->release_touch();
++            }
+         }
+         state_test(f);
+         if (shot_every && frame % shot_every == 0 && f.top && f.bottom) write_ppm(f);
+@@ -168,6 +177,10 @@ public:
+             std::this_thread::sleep_for(std::chrono::milliseconds(2));
+         }
+         if (const std::string e = fsr::net::last_event(); !e.empty()) std::fprintf(stderr, "event: %s\n", e.c_str());
++        // Rollback: save the machine for this frame boundary, or go back (then this returns in an earlier frame).
++        if (rt) fsr::net::rollback_point(live, frame);
++        if (frame % 600 == 0 && fsr::net::rollback_active())
++            std::fprintf(stderr, "rollback: %s\n", fsr::net::rollback_stats().c_str());
+         return frame < frames;
+     }
+     std::vector<int16_t> audio;
+@@ -265,6 +278,8 @@ int main(int argc, char** argv) {
+     std::fprintf(stderr, "game module: %zu functions\n", code.function_count);
+     auto rt = ntr::Runtime::create(std::move(rom), code, host, std::move(options));
+     host.rt = rt.get();
++    fsr::net::rollback_attach(rt.get());
++    fsr::net::set_rollback(std::getenv("FSR_NET_ROLLBACK") != nullptr);
+     const int rc = rt->run();
+     if (!wav_path.empty()) host.write_wav(wav_path);
+     return rc;

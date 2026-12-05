@@ -43,6 +43,28 @@ HoldInfo hold_info();
 void idle();
 void return_to_lobby();  // give up on the missing players now (ends the game's session, as on the hardware)
 
+// Rollback (docs/ROLLBACK.md). The frame driver: the host calls rollback_point() at the end of every frame, after
+// giving the runtime the next frame's input (not while rollback_rerunning(): then rollback_point() replays the
+// recorded input itself). It saves the machine, or loads an earlier state when a guess was wrong: then it returns,
+// true, from the save_state() of that earlier frame (host_frame is set back to it) and frames run again, without
+// video, audio or pacing, until rollback_rerunning() is false.
+}  // namespace fsr::net
+namespace ntr {
+class Runtime;
+}
+namespace fsr::net {
+struct RbInput {
+    uint32_t held = 0, pressed = 0;
+    int tx = -1, ty = -1;  // touch, -1 = none
+};
+void rollback_attach(ntr::Runtime* rt);
+void set_rollback(bool on);
+bool rollback_available();
+bool rollback_active();
+bool rollback_rerunning();
+bool rollback_point(const RbInput& live, uint64_t& host_frame);
+std::string rollback_stats();
+
 // Room chat (works in the room whether or not a group runs).
 struct ChatLine {
     std::string who, text;
