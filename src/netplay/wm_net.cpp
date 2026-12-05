@@ -32,6 +32,7 @@
 
 #include "net_client.hpp"
 #include "ntr/nitro.h"
+#include "ntr/runtime.hpp"
 #include "protocol.hpp"
 
 namespace fsr::net {
@@ -151,6 +152,156 @@ public:
     uint64_t drop_reply_ms = 0;
     uint64_t bye_reply_ms = 0;
 
+    // ---- Rollback (docs/ROLLBACK.md) ----
+    // During play, a step whose data has not come runs on guessed payloads; when the real ones differ, the machine
+    // goes back to the state saved before that step and runs forward again (the frame driver: rollback_point()).
+    bool rb_pref = false;      // this player wants rollback (setting)
+    bool rb_capable = false;   // this build/runtime can save states
+    std::map<int, bool> rb_peer;  // what each seat reported (kPaths flags)
+    struct Pred {
+        uint16_t mask = 0;  // AIDs guessed in this set
+        std::array<std::array<uint8_t, kPayloadSize>, kMaxAids> p{};
+    };
+    std::map<uint32_t, Pred> preds;           // by set step (js)
+    uint32_t rb_target = UINT32_MAX;          // earliest set whose guess turned out wrong
+    static constexpr uint32_t kRbWindow = 8;  // steps guessed ahead at most (then hold)
+    bool rb_disabled = false;                 // turned off for this group (a replay did not match)
+    uint64_t rb_rollbacks = 0, rb_frames_rerun = 0, rb_guessed = 0, rb_held = 0, rb_revised = 0;
+    uint64_t hash_checks = 0, hash_mismatches = 0;
+
+    bool rb_mode() const {
+        return rb_pref && rb_capable && !rb_disabled && wm_online && ds_running && ds_step_known && ds_delay == 2 &&
+               !dead && (parent || connected);
+    }
+
+    // A player's payload `ahead` steps after a real one: the same buttons held, the link frame counter advanced, the
+    // button history shifted (the payload: +6 buttons now, +8..+15 the 4 frames before, +16 the link frame counter).
+    static std::array<uint8_t, kPayloadSize> guess(const std::array<uint8_t, kPayloadSize>& from, uint32_t ahead) {
+        std::array<uint8_t, kPayloadSize> g = from;
+        auto h = [&](int o) { return uint16_t(g[size_t(o)] | g[size_t(o + 1)] << 8); };
+        auto put = [&](int o, uint16_t v) {
+            g[size_t(o)] = uint8_t(v);
+            g[size_t(o + 1)] = uint8_t(v >> 8);
+        };
+        const uint16_t cur = h(6);
+        uint16_t hist[4] = {h(8), h(10), h(12), h(14)};  // 1..4 frames before
+        for (uint32_t i = 0; i < ahead && i < 4; i++) {
+            hist[3] = hist[2];
+            hist[2] = hist[1];
+            hist[1] = hist[0];
+            hist[0] = cur;
+        }
+        for (int i = 0; i < 4; i++) put(8 + 2 * i, hist[i]);
+        const uint32_t fr = link_frame(g) + ahead;
+        for (int i = 0; i < 4; i++) g[size_t(16 + i)] = uint8_t(fr >> (8 * i));
+        return g;
+    }
+
+    // A payload of a player in play (a stage): link state 0x50 and the payload builder's "in play" byte. In menus
+    // the payload carries menu data, which depends on the other players: no guessing there.
+    static bool in_play(const std::array<uint8_t, kPayloadSize>& p) { return p[4] == 0x50 && p[5] == 1; }
+
+    static uint32_t link_frame(const std::array<uint8_t, kPayloadSize>& p) {
+        return uint32_t(p[16]) | uint32_t(p[17]) << 8 | uint32_t(p[18]) << 16 | uint32_t(p[19]) << 24;
+    }
+
+    // The latest real payload of `aid` before set `js`, if guessing from it is sound: within the window, and the
+    // player is in play (its link frame counter advances one per step; in menus it does not, and menus wait).
+    const std::array<uint8_t, kPayloadSize>* guess_base(int aid, uint32_t js, uint32_t& base) const {
+        const uint16_t bit = uint16_t(1u << aid);
+        auto it = steps.lower_bound(js);
+        const std::array<uint8_t, kPayloadSize>* last = nullptr;
+        uint32_t last_st = 0;
+        while (it != steps.begin()) {
+            --it;
+            if (!(it->second.present & bit)) continue;
+            if (!last) {
+                last = &it->second.p[size_t(aid)];
+                last_st = it->first;
+                if (js - last_st > kRbWindow) return nullptr;
+                continue;
+            }
+            const auto& prev = it->second.p[size_t(aid)];
+            const uint32_t f1 = link_frame(*last), f0 = link_frame(prev);
+            if (!in_play(*last) || !in_play(prev) || f1 == 0 || f1 - f0 != last_st - it->first) return nullptr;
+            base = last_st;
+            return last;
+        }
+        return nullptr;
+    }
+
+    // Guesses the missing payloads of set `js`; false if one cannot be guessed (then the game waits, as without
+    // rollback).
+    bool guess_set(uint32_t js, uint16_t missing, Pred& out) const {
+        out.mask = missing;
+        // This console in play too (its latest payload: this step's once made, else the one before).
+        const int me = parent ? 0 : my_aid;
+        auto mine = steps.find(ds_step);
+        if (mine == steps.end() || !(mine->second.present & (1u << me))) mine = steps.find(ds_step - 1);
+        if (mine == steps.end() || !(mine->second.present & (1u << me)) || !in_play(mine->second.p[size_t(me)])) return false;
+        for (int a = 0; a < kMaxAids; a++) {
+            if (!(missing & (1u << a))) continue;
+            uint32_t base = 0;
+            const auto* from = guess_base(a, js, base);
+            if (!from) return false;
+            out.p[size_t(a)] = guess(*from, js - base);
+        }
+        return true;
+    }
+
+    void rb_debug(uint32_t js, uint16_t missing) const {
+        if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && ds_step % 30 == 0) {
+                    auto mine = steps.find(ds_step);
+                    const int me = parent ? 0 : my_aid;
+                    std::string why = "step " + std::to_string(ds_step) + " js " + std::to_string(js) + " missing " +
+                                      std::to_string(missing);
+                    if (mine != steps.end()) {
+                        char b[64];
+                        std::snprintf(b, sizeof b, " mine %02x %02x f%u", mine->second.p[size_t(me)][4],
+                                      mine->second.p[size_t(me)][5], link_frame(mine->second.p[size_t(me)]));
+                        why += b;
+                    }
+                    for (int a = 0; a < kMaxAids; a++) {
+                        if (!(missing & (1u << a))) continue;
+                        int n = 0;
+                        for (auto it = steps.lower_bound(js); it != steps.begin() && n < 3;) {
+                            --it;
+                            if (!(it->second.present & (1u << a))) continue;
+                            char b[64];
+                            std::snprintf(b, sizeof b, " [aid%d st%u %02x %02x f%u]", a, it->first, it->second.p[size_t(a)][4],
+                                          it->second.p[size_t(a)][5], link_frame(it->second.p[size_t(a)]));
+                            why += b;
+                            n++;
+                        }
+                    }
+                    log("rb no guess: %s\n", why.c_str());
+                }
+    }
+
+    // What the frame driver saves with each state: this layer's part of what the game sees.
+    struct Snap {
+        int frame = 0, beacon_timer = 0, state_timer = 0;
+        std::deque<Callback> queue;
+        uint32_t ds_step = 0;
+        bool ds_step_known = false;
+    };
+    void rb_save(Snap& s) const {
+        s.frame = frame;
+        s.beacon_timer = beacon_timer;
+        s.state_timer = state_timer;
+        s.queue = queue;
+        s.ds_step = ds_step;
+        s.ds_step_known = ds_step_known;
+    }
+    void rb_load(const Snap& s) {
+        frame = s.frame;
+        beacon_timer = s.beacon_timer;
+        state_timer = s.state_timer;
+        queue = s.queue;
+        ds_step = s.ds_step;
+        ds_step_known = s.ds_step_known;
+    }
+
     // Desync check
     std::map<uint32_t, std::array<uint32_t, kHashRegions>> my_hashes;               // by step
     std::map<int, std::map<uint32_t, std::array<uint32_t, kHashRegions>>> their_hashes;  // by seat, step
@@ -214,6 +365,15 @@ public:
     // kPaths); the worst pair sets the delay.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
+        if (rb_pref && rb_capable) {  // rollback hides the latency, if every player in the room can do it
+            bool all = true;
+            for (int s = 0; s < kMaxSeats; s++)
+                if (s != net.seat() && (net.seat_mask() & (1u << s))) {
+                    auto it = rb_peer.find(s);
+                    all = all && it != rb_peer.end() && it->second;
+                }
+            if (all) return 2;
+        }
         const int me = net.seat();
         auto rtt = [&](int a, int b) {  // a direct round trip between two seats, -1 if they go through the relay
             int v = -1;
@@ -253,6 +413,7 @@ public:
         Writer w;
         w.u8(kPaths);
         for (int s = 0; s < kMaxSeats; s++) w.u16(net.direct_rtt(s) >= 0 ? uint16_t(net.direct_rtt(s)) : 0xFFFF);
+        w.u8(rb_pref && rb_capable ? 1 : 0);  // flags: bit 0 rollback
         net.send(w.b);
     }
     void on_paths(int seat, Reader& r) {
@@ -261,7 +422,11 @@ public:
             const uint16_t u = r.u16();
             x = u == 0xFFFF ? -1 : u;
         }
-        if (!r.bad && seat >= 0 && seat < kMaxSeats) paths[seat] = v;
+        const uint8_t flags = r.u8();
+        if (!r.bad && seat >= 0 && seat < kMaxSeats) {
+            paths[seat] = v;
+            rb_peer[seat] = (flags & 1) != 0;
+        }
     }
 
     std::string seat_name(int seat) const {
@@ -280,6 +445,9 @@ public:
         wait_since = 0;
         my_hashes.clear();
         their_hashes.clear();
+        preds.clear();
+        rb_target = UINT32_MAX;
+        rb_disabled = false;
         desync_strikes.clear();
         desync_warned = false;
     }
@@ -673,9 +841,25 @@ public:
             if (r.bad) return;
             if (ds_running && int32_t(st - ds_step) < -64) continue;  // long used
             StepData& sd = steps[st];
+            if ((sd.present & (1u << aid)) && sd.p[aid] != pl && aid != my_aid_now()) {
+                // A player's payload revised after its rollback (see ds_step_call). Used already: roll back to it.
+                sd.p[aid] = pl;
+                if (int32_t(st + uint32_t(ds_delay)) < int32_t(ds_step)) {
+                    if (rb_mode()) rb_target = std::min(rb_target, st);
+                    else log("a payload for step %u changed after it was used (desync)\n", st);
+                }
+                continue;
+            }
             if (!(sd.present & (1u << aid))) {
                 sd.p[aid] = pl;
                 sd.present |= uint16_t(1u << aid);
+                // A set that ran on a guess for this player: right, or roll back to it.
+                auto pit = preds.find(st);
+                if (pit != preds.end() && (pit->second.mask & (1u << aid))) {
+                    if (pit->second.p[aid] != pl) rb_target = std::min(rb_target, st);
+                    pit->second.mask = uint16_t(pit->second.mask & ~(1u << aid));
+                    if (!pit->second.mask && rb_target != st) preds.erase(pit);
+                }
             }
         }
     }
@@ -859,7 +1043,11 @@ public:
         const uint16_t need = roster_at(uint32_t(j));
         auto it = steps.find(uint32_t(j));
         const uint16_t have = it != steps.end() ? it->second.present : 0;
-        return uint16_t(need & ~have);
+        const uint16_t missing = uint16_t(need & ~have);
+        Pred g;
+        if (missing && rb_mode() && guess_set(uint32_t(j), missing, g)) return 0;  // rollback: run on a guess
+        if (missing && rb_mode()) rb_debug(uint32_t(j), missing);
+        return missing;
     }
 
     void clear_hold() {
@@ -1182,6 +1370,8 @@ public:
 
     void desync_check(NtrCpu* c) {
         if (ds_step % kHashEvery || ds_step < ds_first_set + uint32_t(ds_delay) + kHashEvery) return;
+        // Rollback: only where every set so far was real (else this state may yet be replaced).
+        if (rb_target != UINT32_MAX || (!preds.empty() && preds.begin()->first + 3 <= ds_step)) return;
         auto h = state_hashes(c);
         // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
@@ -1230,6 +1420,8 @@ public:
                     which += " " + std::to_string(i);
                 }
             int& strikes = desync_strikes[seat];
+            hash_checks++;
+            if (diff) hash_mismatches++;
             if (diff) log("desync check: step %u, %d regions differ from %s:%s\n", it->first, diff, seat_name(seat).c_str(), which.c_str());
             strikes = diff >= 4 ? strikes + 1 : 0;
             if (strikes >= 3 && !desync_warned) {
@@ -1240,6 +1432,18 @@ public:
                              it->first, diff, kHashRegions, which.c_str());
             }
             it = theirs.erase(it);
+        }
+    }
+
+    void write_set(NtrCpu* c, uint32_t set, uint16_t need, const StepData& sd) {
+        wr16(c, set, ds_aids);
+        wr16(c, set + 2, need);
+        uint32_t at = set + 4;
+        for (int a = 0; a < kMaxAids; a++) {
+            if (!(ds_aids & (1u << a))) continue;
+            if (need & (1u << a))
+                for (int i = 0; i < kPayloadSize; i++) wr8(c, at + uint32_t(i), sd.p[size_t(a)][size_t(i)]);
+            at += kPayloadSize;
         }
     }
 
@@ -1256,6 +1460,18 @@ public:
         }
         const uint16_t aid = my_aid_now();
         StepData& mine = steps[ds_step];
+        if ((mine.present & (1u << aid)) && rb_mode()) {
+            // Running a step again after a rollback. This console's payload is its buttons (the same: replayed) and,
+            // around the start and end of play, state that depends on everyone's buttons: then it comes out
+            // differently, and the others get the new one (they roll back to it if they used the old one).
+            std::array<uint8_t, kPayloadSize> now{};
+            for (int i = 0; i < kPayloadSize; i++) now[size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
+            if (now != mine.p[aid]) {
+                mine.p[aid] = now;
+                rb_revised++;
+                send_steps();
+            }
+        }
         if (!(mine.present & (1u << aid))) {
             for (int i = 0; i < kPayloadSize; i++) mine.p[aid][size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             mine.present |= uint16_t(1u << aid);
@@ -1278,6 +1494,28 @@ public:
         }
         const uint32_t js = uint32_t(j);
         const uint16_t need = roster_at(js);
+        // Rollback: what has not come is guessed (and checked when it comes, see on_steps).
+        if (rb_mode()) {
+            auto it = steps.find(js);
+            const uint16_t have = it != steps.end() ? it->second.present : 0;
+            const uint16_t missing = uint16_t(need & ~have);
+            Pred g;
+            if (!missing) {
+                preds.erase(js);
+            } else if (!guess_set(js, missing, g)) {
+                rb_debug(js, missing);
+            } else {
+                StepData sd = it != steps.end() ? it->second : StepData{};
+                for (int a = 0; a < kMaxAids; a++)
+                    if (missing & (1u << a)) sd.p[size_t(a)] = g.p[size_t(a)];
+                preds[js] = g;
+                rb_guessed++;
+                write_set(c, set, need, sd);
+                ds_step++;
+                send_steps();
+                return 0;
+            }
+        }
         // Wait for it: the game must not see a step without data (it counts those, and after about a second of
         // them ends the session), so a network slower than the delay slows the game down instead. Only a much
         // longer silence returns "no data yet".
@@ -1300,15 +1538,7 @@ public:
         // As the hardware: aidBitmap is the session's (StartDataSharing), receivedBitmap who sent; each AID's data
         // at its place among aidBitmap's bits (WM_GetSharedDataAddress).
         const StepData& sd = steps[js];
-        wr16(c, set, ds_aids);
-        wr16(c, set + 2, need);
-        uint32_t at = set + 4;
-        for (int a = 0; a < kMaxAids; a++) {
-            if (!(ds_aids & (1u << a))) continue;
-            if (need & (1u << a))
-                for (int i = 0; i < kPayloadSize; i++) wr8(c, at + uint32_t(i), sd.p[size_t(a)][size_t(i)]);
-            at += kPayloadSize;
-        }
+        write_set(c, set, need, sd);
         static FILE* trace = [] {
             const char* t = std::getenv("FSR_NET_SETS");
             return t ? std::fopen(t, "w") : nullptr;
@@ -1399,6 +1629,93 @@ std::string last_event() {
     std::swap(e, svc().event);
     return e;
 }
+// ---- Rollback frame driver ----
+namespace {
+struct RbSlot {
+    bool used = false;
+    uint32_t step = 0;  // the step the frame after this state calls
+    uint64_t host_frame = 0;
+    RbInput in;
+    ntr::Runtime::StatePtr st;
+    Service::Snap snap;
+};
+ntr::Runtime* g_rt = nullptr;
+std::array<RbSlot, 16> g_ring;
+bool g_rerun = false;
+uint32_t g_rerun_until = 0;
+}  // namespace
+
+void rollback_attach(ntr::Runtime* rt) {
+    g_rt = rt;
+    svc().rb_capable = rt && rt->states_supported();
+    if (svc().rb_capable) rt->set_state_window(int(g_ring.size()) + 2);
+}
+void set_rollback(bool on) { svc().rb_pref = on; }
+bool rollback_available() { return svc().rb_capable; }
+bool rollback_active() { return svc().rb_mode(); }
+bool rollback_rerunning() { return g_rerun && svc().rb_mode(); }
+std::string rollback_stats() {
+    const Service& s = svc();
+    return std::to_string(s.rb_guessed) + " steps on a guess, " + std::to_string(s.rb_rollbacks) + " rollbacks, " +
+           std::to_string(s.rb_frames_rerun) + " frames run again, " + std::to_string(s.rb_revised) + " revised; desync checks " + std::to_string(s.hash_checks) + " (" +
+           std::to_string(s.hash_mismatches) + " differ)" + (s.rb_disabled ? " (rollback off)" : "") +
+           (s.rb_mode() ? "" : " (not in rollback mode)");
+}
+
+static void apply_input(const RbInput& in) {
+    g_rt->set_buttons(in.held, in.pressed);
+    if (in.tx >= 0) g_rt->touch(in.tx, in.ty);
+    else g_rt->release_touch();
+}
+
+bool rollback_point(const RbInput& live, uint64_t& host_frame) {
+    Service& s = svc();
+    if (!g_rt || !s.rb_mode()) {
+        g_rerun = false;
+        for (RbSlot& r : g_ring) r.used = false;
+        return false;
+    }
+    const uint32_t next = s.ds_step;  // the step the next frame calls
+    if (g_rerun && next >= g_rerun_until) g_rerun = false;
+    RbSlot& slot = g_ring[next % g_ring.size()];
+    RbInput in = live;
+    if (g_rerun) {  // the input this frame had the first time
+        if (slot.used && slot.step == next) in = slot.in;
+        apply_input(in);
+    }
+    // A guess turned out wrong: back to the state before the step that used it, and run forward again.
+    if (s.rb_target != UINT32_MAX) {
+        const uint32_t k = s.rb_target + uint32_t(s.ds_delay);
+        RbSlot& back = g_ring[k % g_ring.size()];
+        if (back.used && back.step == k && k < next) {
+            s.preds.erase(s.preds.lower_bound(s.rb_target), s.preds.end());
+            s.rb_target = UINT32_MAX;
+            if (!g_rerun) g_rerun_until = next;
+            g_rerun = true;
+            s.rb_rollbacks++;
+            s.rb_frames_rerun += next - k;
+            g_rt->load_state(*back.st);  // continues in the save_state() below, in the frame `back` was saved in
+        }
+        // Too old to go back to (should not happen within the window): this group cannot roll back.
+        log("rollback: no state for step %u (now %u): rollback off\n", k, next);
+        s.rb_disabled = true;
+        return false;
+    }
+    slot.used = true;
+    slot.step = next;
+    slot.host_frame = host_frame;
+    slot.in = in;
+    s.rb_save(slot.snap);
+    if (!slot.st) slot.st = g_rt->new_state();
+    if (g_rt->save_state(*slot.st)) {  // back here from a rollback
+        s.rb_load(slot.snap);
+        host_frame = slot.host_frame;
+        g_rerun = true;
+        return true;
+    }
+    return g_rerun;
+}
+
 bool holding() {
     static const bool off = std::getenv("FSR_NET_NOHOLD") != nullptr;  // testing: the old in-step wait only
     return !off && svc().evaluate_hold();
