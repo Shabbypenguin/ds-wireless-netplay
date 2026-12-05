@@ -79,3 +79,21 @@ everyone agreed on and run forward again with the real inputs, within one displa
 ### R5. Settings
 
 - "Rollback (experimental)" in the online window, per player; a group uses rollback only if every player has it on.
+
+## Results so far (headless, Linux)
+
+| Test | Guessed steps | Rollbacks | Desync checks | Differ |
+|---|---|---|---|---|
+| R1 replay, 720 frames | – | – | – | identical |
+| 2 players, 50 ±15 ms | ~1,400 | 27 | 27 | 0 |
+| 3 players, 60 ±20 ms (3 runs) | 48–243 per console | 1–8 | 77–80 | 0 |
+| 3 players, 90 ±30 ms | 48–196 | 2–4 | 79–80 | 0 |
+| 2 players, 50 ±15 ms, 5 s and 8 s blackout | 636–717 | 8–9 | 26–27 | 0 |
+
+- Guessing only happens in play (link state 0x50). Menus carry state-dependent data and run on real data only.
+- Save about 4.6 ms, load about 18 ms per rollback (sandbox CPU). Dirty-page tracking for main RAM is the next
+  speed-up.
+- Windows uses a custom fiber switch for state saves, opt-in with `NTR_FIBERS=own` until `fiber-test.exe` passes on
+  real hardware.
+- Testing note: leftover headless processes from an earlier run join the next run's room and cause false
+  mismatches; the test scripts now kill them first.

@@ -1373,6 +1373,9 @@ public:
         // Rollback: only where every set so far was real (else this state may yet be replaced).
         if (rb_target != UINT32_MAX || (!preds.empty() && preds.begin()->first + 3 <= ds_step)) return;
         auto h = state_hashes(c);
+        if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
+            log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
+                preds.empty() ? -1 : int(preds.begin()->first));
         // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
         if (fake >= 0 && ds_step >= uint32_t(fake))
@@ -1694,6 +1697,8 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
             g_rerun = true;
             s.rb_rollbacks++;
             s.rb_frames_rerun += next - k;
+            log("rollback: back to step %u (set %u was guessed wrong), %u frames to run again\n", k, k - uint32_t(s.ds_delay),
+                next - k);
             g_rt->load_state(*back.st);  // continues in the save_state() below, in the frame `back` was saved in
         }
         // Too old to go back to (should not happen within the window): this group cannot roll back.
