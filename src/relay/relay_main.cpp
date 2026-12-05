@@ -47,6 +47,7 @@ struct Seat {
     Addr addr;
     std::string name;
     uint64_t last_ms = 0;
+    uint64_t token = 0;  // the client's: rejoining with it (from any address) gets this seat back
     // Ping: the relay asks every second; the seat's ping is the worst of the last 10 answers.
     uint32_t ping_token = 0;
     uint64_t ping_sent_ms = 0;
@@ -72,7 +73,7 @@ struct Room {
     }
 };
 
-constexpr uint64_t kTimeoutMs = 10000;
+constexpr uint64_t kTimeoutMs = uint64_t(kSeatHoldSeconds + 5) * 1000;  // clients give up at 60 s
 
 int g_sock = -1;
 std::map<std::string, Room> g_rooms;
@@ -90,6 +91,11 @@ std::vector<uint8_t> room_packet(const Room& r, int welcome_seat) {
     for (const Seat& s : r.seats) w.str(s.used ? s.name : std::string(), kNameLen);
     w.u8(uint8_t(r.host_seat));
     for (const Seat& s : r.seats) w.u16(s.used ? s.ping_ms() : 0xFFFF);
+    const uint64_t t = now_ms();
+    for (const Seat& s : r.seats) {
+        const uint64_t silent = s.used && t > s.last_ms ? (t - s.last_ms) / 1000 : 0;
+        w.u8(uint8_t(silent >= uint64_t(kAwaySeconds) ? std::min<uint64_t>(silent, 255) : 0));
+    }
     return w.b;
 }
 
@@ -168,8 +174,11 @@ void handle(const Addr& from, const uint8_t* p, size_t n) {
         const std::string room = r.str(kRoomLen), name = r.str(kNameLen);
         const uint32_t password = r.u32();
         const bool create = r.u8() != 0;
-        if (r.bad || room.empty()) return;
+        const uint32_t tlo = r.u32(), thi = r.u32();
+        const uint64_t token = uint64_t(thi) << 32 | tlo;
+        const int want = r.u8();
         if (proto != kProtocol) return send_to(from, {kRefused, kWrongProtocol});
+        if (r.bad || room.empty()) return;
         if (where != g_where.end()) {  // a resend: answer again
             Room& rm = g_rooms[where->second.first];
             rm.seats[where->second.second].last_ms = now_ms();
@@ -180,12 +189,27 @@ void handle(const Addr& from, const uint8_t* p, size_t n) {
         Room& rm = g_rooms[room];
         if (!exists) rm.password = password;
         else if (rm.password && rm.password != password) return send_to(from, {kRefused, kWrongPassword});
-        int seat = -1;
+        // Coming back after a drop (new address, or the old one forgotten): the same seat.
+        if (token)
+            for (int i = 0; i < kMaxSeats; i++) {
+                Seat& st = rm.seats[i];
+                if (!st.used || st.token != token) continue;
+                g_where.erase(st.addr.key());
+                st.addr = from;
+                st.name = name;
+                st.last_ms = now_ms();
+                g_where[key] = {room, i};
+                std::printf("room %s: seat %d back (%s)\n", room.c_str(), i, name.c_str());
+                send_to(from, room_packet(rm, i));
+                announce(rm);
+                return;
+            }
+        int seat = want >= 0 && want < kMaxSeats && !rm.seats[want].used ? want : -1;
         for (int i = 0; i < kMaxSeats && seat < 0; i++)
             if (!rm.seats[i].used) seat = i;
         if (seat < 0) return send_to(from, {kRefused, kRoomFull});
         if (!exists || !rm.seats[rm.host_seat].used) rm.host_seat = seat;
-        rm.seats[seat] = Seat{true, from, name, now_ms()};
+        rm.seats[seat] = Seat{true, from, name, now_ms(), token};
         g_where[key] = {room, seat};
         std::printf("room %s: seat %d joined (%s)\n", room.c_str(), seat, name.c_str());
         send_to(from, room_packet(rm, seat));

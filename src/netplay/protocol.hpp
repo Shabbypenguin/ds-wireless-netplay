@@ -9,7 +9,7 @@
 
 namespace fsr::net {
 
-constexpr uint16_t kProtocol = 2;
+constexpr uint16_t kProtocol = 3;
 constexpr int kMaxSeats = 4;
 constexpr int kNameLen = 16;
 constexpr int kRoomLen = 16;
@@ -17,13 +17,15 @@ constexpr size_t kMaxPacket = 1200;
 
 // Relay packets (first byte).
 enum RelayType : uint8_t {
-    kJoin = 1,       // client: u16 protocol, room[16], name[16], u32 password hash (0 none), u8 create if missing
+    kJoin = 1,       // client: u16 protocol, room[16], name[16], u32 password hash (0 none), u8 create if missing,
+                     //         u32 token lo, u32 token hi (gets the same seat back after a drop), u8 wanted seat (0xFF any)
     kData = 2,       // client: payload, for every other seat in the room
     kDataFrom = 3,   // relay: u8 seat, payload
     kLeave = 4,      // client: leaving the room
     kKeepalive = 5,  // client: still here (every second when idle)
     kWelcome = 6,    // relay: u8 your seat, then as kRoom
-    kRoom = 7,       // relay: u8 seat mask, names[4][16], u8 host seat, u16 ping ms[4] (every second)
+    kRoom = 7,       // relay: u8 seat mask, names[4][16], u8 host seat, u16 ping ms[4], u8 seconds silent[4]
+                     //        (0 = here; a silent seat is held for kSeatHoldSeconds), every second
     kRefused = 8,    // relay: u8 reason (see Refusal)
     kList = 9,       // client: u16 protocol; asks for the room list (no room needed)
     kRooms = 10,     // relay: u8 count, then per room: name[16], host name[16], u8 seat mask, u8 locked, u8 status
@@ -31,6 +33,10 @@ enum RelayType : uint8_t {
     kPong = 12,      // client: u32 token, echoed
     kStatus = 13,    // client: u8 room status (shown in the room list)
 };
+
+// A seat whose player went silent (dropped) is kept this long so they can come back to it; the game waits for them.
+constexpr int kAwaySeconds = 3;       // silent this long: shown as away
+constexpr int kSeatHoldSeconds = 60;  // then the seat is given up (the game's group ends)
 
 enum Refusal : uint8_t { kRoomFull = 1, kWrongProtocol = 2, kWrongPassword = 3, kNoSuchRoom = 4 };
 enum RoomStatus : uint8_t { kRoomLobby = 0, kRoomPlaying = 1 };
@@ -49,6 +55,9 @@ enum AppType : uint8_t {
     kChildState = 2,   // a WM child that wants to join or is joined, repeated
     kSteps = 3,        // DataSharing payloads, the latest few steps
     kBye = 4,          // leaving the group
+    kDrop = 5,         // u32 session, u8 AID mask: give up on these players now ("Return to lobby")
+    kHash = 6,         // u32 session, u32 step, u8 n, n x u32: hashes of the shared game state at that step (desync check)
+    kChat = 7,         // u8 length, text (UTF-8)
 };
 
 // Little helpers for building and reading packets.

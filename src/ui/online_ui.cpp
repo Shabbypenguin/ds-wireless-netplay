@@ -42,7 +42,7 @@ void OnlineWindow::menu_items() {
         open = !open;
         if (open) opened_ms_ = net::now_ms();
     }
-    if (c.joined()) {
+    if (c.joined() || c.reconnecting()) {
         ImGui::TextDisabled("In room \"%s\" (%d players)", c.room().c_str(), __builtin_popcount(c.seat_mask()));
         if (ImGui::MenuItem("Leave room")) {
             if (net::group_active()) want_leave_ = open = true;
@@ -59,9 +59,48 @@ void OnlineWindow::tick() {
     }
     const std::string e = net::last_event();
     if (!e.empty()) notify_(e);
+    room_notices();
+    // New chat lines: shown in the window when it is open, else as a message at the bottom.
+    const auto& lines = net::chat_lines();
+    if (net::chat_unread() > 0) {
+        if (!open)
+            for (size_t i = lines.size() - std::min<size_t>(lines.size(), size_t(net::chat_unread())); i < lines.size(); i++)
+                if (!lines[i].system) notify_(lines[i].who + ": " + lines[i].text);
+        net::chat_mark_read();
+        chat_scroll_ = true;
+    }
+}
+
+// "<name> joined / left the room" in the chat, from the relay's seat list.
+void OnlineWindow::room_notices() {
+    NetClient& c = net::client();
+    const bool in_room = c.joined();
+    if (!in_room) {
+        if (last_in_room_ && !c.reconnecting()) last_mask_ = 0;
+        last_in_room_ = c.reconnecting() && last_in_room_;
+        return;
+    }
+    const uint8_t m = c.seat_mask();
+    if (!last_in_room_) {
+        net::add_chat_notice("You joined \"" + c.room() + "\".");
+        last_in_room_ = true;
+        last_mask_ = m;
+        for (int s = 0; s < 4; s++) last_names_[s] = c.seat_name(s);
+        net::chat_mark_read();
+        return;
+    }
+    for (int s = 0; s < 4; s++) {
+        const bool was = last_mask_ & (1u << s), is = m & (1u << s);
+        if (is && !was) net::add_chat_notice((c.seat_name(s).empty() ? "A player" : c.seat_name(s)) + " joined the room.");
+        if (was && !is) net::add_chat_notice((last_names_[s].empty() ? "A player" : last_names_[s]) + " left the room.");
+        if (is) last_names_[s] = c.seat_name(s);
+    }
+    last_mask_ = m;
 }
 
 void OnlineWindow::draw_overlay() {
+    draw_hold();
+    if (net::hold_info().kind == net::HoldKind::Away || net::hold_info().kind == net::HoldKind::SelfLost) return;
     const std::string w = net::wait_status();
     if (w.empty()) return;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -80,7 +119,8 @@ void OnlineWindow::draw() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 8, vp->WorkPos.y + 8), ImGuiCond_FirstUseEver, ImVec2(1.f, 0.f));
     ImGui::SetNextWindowSize(ImVec2(em * 24, em * 26), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Online play", &open, ImGuiWindowFlags_NoCollapse)) {
+    // No keyboard navigation inside: the game's keys must not press its buttons (text boxes still take typing).
+    if (!ImGui::Begin("Online play", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs)) {
         ImGui::End();
         return;
     }
@@ -96,7 +136,7 @@ void OnlineWindow::draw() {
     }
     draw_relays();
     ImGui::Separator();
-    if (net::client().joined()) draw_room();
+    if (net::client().joined() || net::client().reconnecting()) draw_room();
     else draw_browser();
     ImGui::End();
 }
@@ -218,6 +258,8 @@ void OnlineWindow::draw_browser() {
 void OnlineWindow::draw_room() {
     const float em = ImGui::GetFontSize();
     NetClient& c = net::client();
+    if (c.reconnecting())
+        ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "Lost the relay: reconnecting...");
     ImGui::Text("Room \"%s\"", c.room().c_str());
     ImGui::SameLine();
     if (ImGui::Button("Leave room")) {
@@ -240,7 +282,8 @@ void OnlineWindow::draw_room() {
             if (s == c.host_seat()) n += " - room host";
             ImGui::TextUnformatted(n.c_str());
             ImGui::TableNextColumn();
-            if (c.seat_ping(s) >= 0) ImGui::Text("%d ms", c.seat_ping(s));
+            if (c.seat_away(s) > 0) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "away");
+            else if (c.seat_ping(s) >= 0) ImGui::Text("%d ms", c.seat_ping(s));
             else ImGui::TextDisabled("...");
         }
         ImGui::EndTable();
@@ -255,14 +298,85 @@ void OnlineWindow::draw_room() {
         const int d = net::auto_delay();
         ImGui::Text("Input delay for a new group: %d frames (%d ms)", d, d * 1000 / 60);
     }
-    ImGui::TextDisabled("Set automatically from everyone's ping when the group is made. Each button press takes "
-                        "this long to show up, for everyone alike; if the network gets slower than this, the game slows "
-                        "down rather than breaking.");
-    if (!playing) {
-        ImGui::Spacing();
-        ImGui::TextDisabled("Now start the game's multiplayer: one player chooses Create a group, the others Join a group.");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Set automatically from everyone's ping when the group is made. Each button press takes\n"
+                          "this long to show up, for everyone alike; if the network gets slower than this, the game\n"
+                          "slows down rather than breaking.");
+    if (!playing)
+        ImGui::TextDisabled("Start the game's multiplayer: one player chooses Create a group, the others Join a group.");
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+    draw_chat();
+}
+
+void OnlineWindow::draw_chat() {
+    const float em = ImGui::GetFontSize();
+    const auto& lines = net::chat_lines();
+    const float input_h = ImGui::GetFrameHeightWithSpacing();
+    if (ImGui::BeginChild("chat", ImVec2(0, -input_h), ImGuiChildFlags_None)) {
+        ImGui::PushTextWrapPos(0);
+        for (const auto& l : lines) {
+            if (l.system) ImGui::TextDisabled("%s", l.text.c_str());
+            else {
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.f, 1.f), "%s:", l.who.c_str());
+                ImGui::SameLine();
+                ImGui::TextUnformatted(l.text.c_str());
+            }
+        }
+        ImGui::PopTextWrapPos();
+        if (chat_scroll_ || lines.size() != chat_seen_) ImGui::SetScrollHereY(1.f);
+        chat_scroll_ = false;
+        chat_seen_ = lines.size();
+    }
+    ImGui::EndChild();
+    if (chat_refocus_) {
+        ImGui::SetKeyboardFocusHere();
+        chat_refocus_ = false;
+    }
+    ImGui::SetNextItemWidth(-em * 4);
+    const bool enter = ImGui::InputTextWithHint("##chat", "Say something", chat_buf_, sizeof chat_buf_,
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    const bool joined = net::client().joined();
+    ImGui::BeginDisabled(!joined || chat_buf_[0] == 0);
+    const bool send = ImGui::Button("Send");
+    ImGui::EndDisabled();
+    if ((enter || send) && joined && chat_buf_[0]) {
+        net::send_chat(chat_buf_);
+        chat_buf_[0] = 0;
+        chat_refocus_ = enter;  // keep typing after Enter
+    }
+}
+
+// A player dropped (or this console lost the relay): the game is held; a countdown and "Return to lobby".
+void OnlineWindow::draw_hold() {
+    const net::HoldInfo h = net::hold_info();
+    if (h.kind != net::HoldKind::Away && h.kind != net::HoldKind::SelfLost) return;
+    const float em = ImGui::GetFontSize();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.4f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.92f);
+    ImGui::Begin("##hold", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::PushTextWrapPos(em * 22);
+    if (h.kind == net::HoldKind::Away) {
+        ImGui::Text("Waiting for %s...", h.who.c_str());
+        ImGui::TextDisabled("Their connection dropped. The game is paused for everyone until they are back.");
+    } else {
+        ImGui::TextUnformatted("Connection to the relay lost. Reconnecting...");
+        ImGui::TextDisabled("The game is paused for everyone until this console is back.");
     }
     ImGui::PopTextWrapPos();
+    ImGui::Text("%d:%02d", h.seconds_left / 60, h.seconds_left % 60);
+    ImGui::SameLine();
+    ImGui::TextDisabled("then the group ends");
+    if (ImGui::Button("Return to lobby")) net::return_to_lobby();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(h.kind == net::HoldKind::Away ? "Stop waiting: the game's session ends for everyone (you stay in the room)."
+                                                       : "Stop waiting: the game's session ends on this console.");
+    ImGui::End();
 }
 
 void OnlineWindow::draw_popups() {

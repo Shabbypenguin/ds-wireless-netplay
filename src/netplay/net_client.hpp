@@ -53,6 +53,11 @@ public:
     bool poll(int& from_seat, std::vector<uint8_t>& payload);
 
     bool joined() const { return state_ == RoomState::Joined; }
+    // Was in the room and lost the relay (no word for a few seconds): rejoining, to the same seat.
+    bool reconnecting() const { return state_ == RoomState::Joining && was_joined_; }
+    uint64_t silent_ms() const;  // since the relay was last heard
+    // Seconds the relay has not heard from a seat (0 = here; counted once it is kAwaySeconds).
+    int seat_away(int s) const { return away_[size_t(s) & 3]; }
     int seat() const { return seat_; }
     int host_seat() const { return host_seat_; }
     uint8_t seat_mask() const { return mask_; }
@@ -66,10 +71,12 @@ private:
     void send_now(const std::vector<uint8_t>& b);
     void send_join();
     void tick();
+    bool new_socket();
 
     intptr_t sock_ = -1;
     std::array<uint8_t, 32> addr_{};
     int addr_len_ = 0;
+    int family_ = 0;
     std::string relay_;
     RoomState state_ = RoomState::None;
     std::string room_, name_;
@@ -82,11 +89,17 @@ private:
     uint64_t rooms_ms_ = 0;
     uint64_t last_send_ms_ = 0, last_join_ms_ = 0, last_recv_ms_ = 0;
     std::array<int, kMaxSeats> pings_{-1, -1, -1, -1};
+    std::array<int, kMaxSeats> away_{};
+    uint64_t token_ = 0;
+    bool was_joined_ = false;
     std::string error_;
     // Testing: FSR_NET_LAG_MS=a[,j] delays every outgoing packet by a ms (+ up to j ms of jitter).
     int lag_ms_ = 0, jitter_ms_ = 0;
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> delayed_;
     uint32_t rng_ = 12345;
+    // Testing: FSR_NET_BLACKOUT=start_s,length_s drops all traffic for a while (a lost connection).
+    uint64_t open_ms_ = 0, blackout_from_ = 0, blackout_to_ = 0;
+    bool blacked_out() const;
 };
 
 uint64_t now_ms();

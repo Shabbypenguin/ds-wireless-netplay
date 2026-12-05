@@ -1,0 +1,100 @@
+From 9a075113e63c039360fb5f563c1c798d41f0066d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:21:25 +0000
+Subject: [PATCH] Netplay: reconnect countdown, return to lobby, desync check,
+ room chat
+
+- Relay protocol 3: seat tokens (rejoin the same seat from any address),
+  seats held 60 s when silent, seconds-silent per seat in room updates.
+- The game is held between frames while a player's data is missing
+  (app and headless); away players get a 60 s countdown with "Return to
+  lobby"; a dropped player who returns is told; fresh socket on rejoin.
+- Desync check: 64 region hashes of shared game state every 60 steps;
+  warns after 3 checks with 4+ regions differing.
+- Room chat in the online window; join/leave notices; chat as toasts
+  when the window is closed.
+- Online window no longer takes game keys (no nav inputs); keyboard
+  blocked only while typing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/app.cpp      | 18 +++++++++++++++---
+ kq9e/headless.cpp | 25 +++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index db8d664..6f93e7a 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -995,11 +995,23 @@ public:
+             render();
+             next_frame = SDL_GetTicksNS();
+         }
++        // Online: held between frames while a player's data is missing (a slow or dropped connection). The game never
++        // sees the gap; the UI keeps going (the countdown and "Return to lobby" are in the online window's overlay).
++        while (fsr::net::holding() && !stopping()) {
++            fsr::net::idle();
++            SDL_Delay(4);
++            handle_events();
++            poll_dialog();
++            render();
++            next_frame = SDL_GetTicksNS();
++        }
+         if (stopping()) return false;
+ 
+-        const bool game_input = !ui_blocks_game() && !ImGui::GetIO().WantCaptureKeyboard;
+-        if (swap_pressed() && game_input) swap_screens();
+-        const uint32_t keys = game_input ? (key_buttons() | pad_buttons()) : 0;
++        // Keyboard: not while typing in a text box (chat, names). Controller: only blocked by the windows that pause.
++        const bool game_input = !ui_blocks_game();
++        const bool key_input = game_input && !ImGui::GetIO().WantTextInput;
++        if (swap_pressed() && key_input) swap_screens();
++        const uint32_t keys = (key_input ? key_buttons() : 0) | (game_input ? pad_buttons() : 0);
+         rt->set_buttons(keys, keys & ~last_held);
+         last_held = keys;
+         float mx, my;
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index 5f3a743..5af5190 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -13,7 +13,11 @@
+ #include <string>
+ #include <vector>
+ 
++#include <chrono>
++#include <thread>
++
+ #include "kq9e_hooks.hpp"
++#include "wm_net.hpp"
+ #include "module_loader.hpp"
+ #include "ntr/recomp.h"
+ #include "ntr/runtime.hpp"
+@@ -81,6 +85,27 @@ public:
+         }
+         if (shot_every && frame % shot_every == 0 && f.top && f.bottom) write_ppm(f);
+         if (frame % 300 == 0) std::fprintf(stderr, "frame %llu (%.2f ms emulation)\n", (unsigned long long)frame, f.emu_ms);
++        // Online: held between frames while a player's data is missing, as the app does.
++        // Testing: FSR_NET_GIVEUP_MS=n presses "Return to lobby" after holding n ms for an away player.
++        static const long giveup = std::getenv("FSR_NET_GIVEUP_MS") ? std::atol(std::getenv("FSR_NET_GIVEUP_MS")) : -1;
++        auto t0 = std::chrono::steady_clock::now();
++        int last_sec = -1;
++        while (fsr::net::holding()) {
++            fsr::net::idle();
++            const auto hi = fsr::net::hold_info();
++            const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
++            if (ms / 1000 != last_sec && hi.kind != fsr::net::HoldKind::Lag) {
++                last_sec = int(ms / 1000);
++                std::fprintf(stderr, "hold frame %llu: %s %s, %d s left\n", (unsigned long long)frame,
++                             hi.kind == fsr::net::HoldKind::Away ? "away" : "self-lost", hi.who.c_str(), hi.seconds_left);
++            }
++            if (giveup >= 0 && hi.kind != fsr::net::HoldKind::Lag && ms >= giveup) {
++                std::fprintf(stderr, "return to lobby at frame %llu\n", (unsigned long long)frame);
++                fsr::net::return_to_lobby();
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        }
++        if (const std::string e = fsr::net::last_event(); !e.empty()) std::fprintf(stderr, "event: %s\n", e.c_str());
+         return frame < frames;
+     }
+     std::vector<int16_t> audio;

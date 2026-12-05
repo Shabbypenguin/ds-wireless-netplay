@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <string>
 
 #include "net_client.hpp"
@@ -28,6 +29,30 @@ std::string wait_status();  // "Waiting for <name>..." while the game waits on t
 std::string last_event();   // the last thing worth telling the player ("<name> left the group"), clears on read
 
 int input_delay();  // the game's input delay in frames (2 when no group runs online)
+
+// The game is held between frames while the next step waits for a player's data. The app keeps drawing (and calls
+// idle()) instead of running frames until holding() is false.
+enum class HoldKind { None, Lag, Away, SelfLost };
+struct HoldInfo {
+    HoldKind kind = HoldKind::None;
+    std::string who;     // the missing players (Away, Lag)
+    int seconds_left = 0;  // until the group is given up (Away, SelfLost)
+};
+bool holding();
+HoldInfo hold_info();
+void idle();
+void return_to_lobby();  // give up on the missing players now (ends the game's session, as on the hardware)
+
+// Room chat (works in the room whether or not a group runs).
+struct ChatLine {
+    std::string who, text;
+    bool system = false;
+};
+const std::deque<ChatLine>& chat_lines();
+void send_chat(const std::string& text);
+void add_chat_notice(const std::string& text);
+int chat_unread();
+void chat_mark_read();
 
 // Testing: KQ9E_NET=host:port/room/name (joins at start), KQ9E_NET_DELAY=frames (fixed delay).
 void init_from_env();
