@@ -266,13 +266,17 @@ void OnlineWindow::draw_room() {
         if (net::group_active()) want_leave_ = true;
         else c.leave();
     }
-    if (ImGui::BeginTable("seats", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 2);
+    const bool i_host = c.seat() == c.host_seat();
+    if (ImGui::BeginTable("seats", i_host ? 5 : 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 1.5f);
         ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 4);
+        ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 3.5f);
+        ImGui::TableSetupColumn("Link", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
+        if (i_host) ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
         ImGui::TableHeadersRow();
         for (int s = 0; s < 4; s++) {
             if (!(c.seat_mask() & (1u << s))) continue;
+            ImGui::PushID(s);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%d", s + 1);
@@ -285,6 +289,42 @@ void OnlineWindow::draw_room() {
             if (c.seat_away(s) > 0) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "away");
             else if (c.seat_ping(s) >= 0) ImGui::Text("%d ms", c.seat_ping(s));
             else ImGui::TextDisabled("...");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Round trip to the relay.");
+            ImGui::TableNextColumn();
+            if (s != c.seat()) {
+                if (c.direct(s)) {
+                    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.6f, 1), "direct");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Your packets go straight to this player (round trip %d ms), not through the relay.",
+                                          c.direct_rtt(s));
+                } else {
+                    ImGui::TextDisabled("relay");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Packets to this player go through the relay (a direct path did not work,\n"
+                                          "or is still being tried).");
+                }
+            }
+            if (i_host) {
+                ImGui::TableNextColumn();
+                if (s != c.seat() && ImGui::SmallButton("Remove")) {
+                    kick_seat_ = s;
+                    kick_name_ = c.seat_name(s);
+                    ImGui::OpenPopup("Remove player?");
+                }
+                if (ImGui::BeginPopupModal("Remove player?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                    ImGui::Text("Remove %s from the room?", kick_name_.c_str());
+                    ImGui::TextDisabled("They cannot come back to this room for 30 minutes.");
+                    if (net::group_active()) ImGui::TextDisabled("The group playing now ends.");
+                    if (ImGui::Button("Remove")) {
+                        net::client().kick(kick_seat_);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                }
+            }
+            ImGui::PopID();
         }
         ImGui::EndTable();
     }
