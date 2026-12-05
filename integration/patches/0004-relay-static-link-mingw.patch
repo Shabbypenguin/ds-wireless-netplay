@@ -1,0 +1,25 @@
+From 8390179e3e77084bb1f7d7fbc8aa4957e105ef5f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 03:07:28 +0000
+Subject: [PATCH] fsr-relay: link statically on MinGW
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/kq9e/CMakeLists.txt b/kq9e/CMakeLists.txt
+index 849a460..c74cf58 100644
+--- a/kq9e/CMakeLists.txt
++++ b/kq9e/CMakeLists.txt
+@@ -55,6 +55,9 @@ endif()
+ add_executable(fsr-relay netplay/relay_main.cpp)
+ if(WIN32)
+   target_link_libraries(fsr-relay PRIVATE ws2_32)
++  if(NOT MSVC)
++    target_link_options(fsr-relay PRIVATE -static -static-libgcc -static-libstdc++)
++  endif()
+ endif()
+ 
+ # Headless test runner.
