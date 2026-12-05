@@ -1259,6 +1259,13 @@ public:
         if (!(mine.present & (1u << aid))) {
             for (int i = 0; i < kPayloadSize; i++) mine.p[aid][size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             mine.present |= uint16_t(1u << aid);
+            // Research (FSR_NET_PAYLOADS=file): this console's payload every step, for rollback's prediction.
+            static FILE* pf = std::getenv("FSR_NET_PAYLOADS") ? std::fopen(std::getenv("FSR_NET_PAYLOADS"), "w") : nullptr;
+            if (pf) {
+                std::fprintf(pf, "%u ", ds_step);
+                for (int i = 0; i < kPayloadSize; i++) std::fprintf(pf, "%02x", mine.p[aid][size_t(i)]);
+                std::fprintf(pf, "\n");
+            }
             send_steps();
         }
         const int32_t j = int32_t(ds_step) - ds_delay;
