@@ -175,10 +175,28 @@ The relay pings every seat once a second and reports each seat's ping (worst of 
 host's game starts a group, the delay is worked out from the two highest pings and fixed for that group; the other
 consoles take the host's value:
 
-    delay = clamp(ceil((p1 + p2) / 2 * 60 / 1000) + 2, 2, 12) frames
+    delay = clamp(ceil((p1 + p2) / 2 * 60 / 1000) + 1, 2, 12) frames
 
-There is no manual setting. If the network gets slower than the delay during play, the game slows down instead of
+Each seat's ping is the 8th lowest of its last 10 answers (one spike does not raise the delay), and clients answer
+the relay's pings from a receive thread, at once. There is no manual setting. If the network gets slower than the delay during play, the game slows down instead of
 breaking.
+
+### 4.7 Drops, reconnecting, desync check, chat (protocol 3)
+
+- **Held, not broken:** when the next step needs a player's data that has not come, the app stops running frames
+  (the game never sees a gap) and keeps drawing. A slow player shows "Waiting for <name>..."; one the relay has not
+  heard from for 3 s shows a popup with a 60-second countdown and **Return to lobby**. A console that lost the relay
+  shows "Reconnecting..." with the same countdown.
+- **Reconnect:** after 2.5 s of silence the client opens a fresh socket and rejoins with its seat token; the relay
+  gives the same seat back (from any address) and keeps a silent seat for 65 s. Play resumes where it stopped.
+- **Giving up** (60 s, or Return to lobby): the host drops the player from the group, which the game handles as a
+  DS going out of range (its own "communication error" / "connection lost"). A dropped player who comes back is
+  told and its game ends the group too. Leave room still ends things at once.
+- **Desync check:** every 60 steps each console hashes about 800 blocks of main RAM known (from 2-, 3- and 4-player
+  test runs) to hold shared game state, in 64 regions, and sends them; 4 or more regions differing on 3 checks in a
+  row warns the players and logs the step. Fewer differences are only logged (console-local memory the tests missed).
+- **Room chat** in the Online play window (relayed as program messages; no relay change), with join / leave notices
+  and chat shown as messages when the window is closed.
 
 ## 5. Failure behaviour
 
@@ -186,7 +204,7 @@ breaking.
 |---|---|
 | Packet loss | Covered by the 8-step redundancy; long loss → waiting |
 | One player slow | Everyone waits for that player (lockstep) |
-| Player leaves the room or drops (6 s silence) | Their data stops, as when a DS goes out of range; the game ends the session for everyone with "Connection to the group has been lost" and returns to Create / Join. The room stays, so a new group can be made |
+| Player leaves the room, or is gone 60 s / "Return to lobby" | Their data stops, as when a DS goes out of range; the game ends the session for everyone with "Connection to the group has been lost" and returns to Create / Join. The room stays, so a new group can be made |
 | Host drops | Same; the relay hands "room host" to the next seat |
 | Version mismatch | Refused at join with a message |
 | Desync (should not happen) | Logged with the step number; session continues, players warned |

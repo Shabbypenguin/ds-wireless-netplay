@@ -22,7 +22,10 @@
 #include <memory>
 #include <random>
 #include <thread>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
 #endif
 #include <vector>
@@ -1075,7 +1078,7 @@ public:
     void dump_blocks(NtrCpu* c, uint32_t step) {
         static FILE* f = [] {
             const char* t = std::getenv("FSR_NET_BLOCKS");  // a prefix: one file per process
-            return t ? std::fopen((std::string(t) + "_" + std::to_string(::getpid()) + ".bin").c_str(), "wb") : nullptr;
+            return t ? std::fopen((std::string(t) + "_" + std::to_string(getpid()) + ".bin").c_str(), "wb") : nullptr;
         }();
         if (!f) return;
         std::fwrite(&step, 4, 1, f);
