@@ -1,0 +1,32 @@
+From 379791dd672c4dd811b69283474de887d0882e79 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 14:44:07 +0000
+Subject: [PATCH] Windows: own fiber switch by default (fiber-test passed on
+ real hardware); NTR_FIBERS=os to go back
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ runtime/src/fiber.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/src/fiber.cpp b/runtime/src/fiber.cpp
+index 381d997..c7f6429 100644
+--- a/runtime/src/fiber.cpp
++++ b/runtime/src/fiber.cpp
+@@ -104,12 +104,12 @@ struct Fiber {
+     void* arg = nullptr;
+ };
+ 
+-// Until our switch has been tried on real Windows machines, the OS fibers stay the default: NTR_FIBERS=own selects
+-// ours (and with it rollback).
++// Our switch is the default (it lets the runtime save and load fiber stacks, which rollback needs). NTR_FIBERS=os goes
++// back to the OS fibers (no rollback) in case a machine has trouble with ours.
+ static bool os_fibers() {
+     static const bool os = [] {
+         char v[16] = {};
+-        return !(GetEnvironmentVariableA("NTR_FIBERS", v, sizeof v) > 0 && std::strcmp(v, "own") == 0);
++        return GetEnvironmentVariableA("NTR_FIBERS", v, sizeof v) > 0 && std::strcmp(v, "os") == 0;
+     }();
+     return os;
+ }

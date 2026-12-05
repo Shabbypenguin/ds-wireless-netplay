@@ -93,7 +93,7 @@ everyone agreed on and run forward again with the real inputs, within one displa
 - Guessing only happens in play (link state 0x50). Menus carry state-dependent data and run on real data only.
 - Save about 4.6 ms, load about 18 ms per rollback (sandbox CPU). Dirty-page tracking for main RAM is the next
   speed-up.
-- Windows uses a custom fiber switch for state saves, opt-in with `NTR_FIBERS=own` until `fiber-test.exe` passes on
-  real hardware.
+- Windows uses a custom fiber switch for state saves (default since it passed `fiber-test` on real hardware;
+  `NTR_FIBERS=os` goes back to the OS fibers, without rollback).
 - Testing note: leftover headless processes from an earlier run join the next run's room and cause false
   mismatches; the test scripts now kill them first.
