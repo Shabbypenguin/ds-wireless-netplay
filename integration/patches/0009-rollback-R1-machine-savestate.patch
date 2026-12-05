@@ -1,0 +1,832 @@
+From a9835e62fb13dd859e2db6018a17380092456656 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:26:02 +0000
+Subject: [PATCH] Rollback R1: save and load the whole machine at a frame
+ boundary
+
+Runtime::save_state / load_state (setjmp-like, from on_frame): a helper
+fiber copies melonDS's savestate, the recompiled CPU, the runtime's
+state and every suspended guest fiber's context and used stack, and
+loads them back in place. Ended fibers wait out the state window.
+Linux (ucontext) only for now; Windows needs its own fiber switch.
+
+Fixes found by the replay test: melonDS's DSi loader resets the ARM9
+clock from SCFG (the runtime runs it faster): restored after loading;
+the DSi Wi-Fi chip's transfer in progress is now saved; the ROM
+checksum is cached (3.5 ms per save/load).
+
+headless: NTR_STATE_TEST=N,M,R replays M frames R times and compares
+state hashes (720 frames, title and menu loading: identical).
+docs/ROLLBACK.md: the plan. Payload research dump (FSR_NET_PAYLOADS).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/headless.cpp                |  75 +++++++++++
+ runtime/include/ntr/runtime.hpp  |  17 +++
+ runtime/src/fiber.cpp            |  46 +++++++
+ runtime/src/fiber.hpp            |  13 ++
+ runtime/src/runtime.cpp          | 223 ++++++++++++++++++++++++++++++-
+ runtime/src/runtime_internal.hpp |  49 +++++++
+ third_party/README.md            |   5 +
+ third_party/melonds-local.patch  | 190 ++++++++++++++++++++++++++
+ 8 files changed, 616 insertions(+), 2 deletions(-)
+ create mode 100644 third_party/melonds-local.patch
+
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index 5af5190..9360438 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -76,6 +76,67 @@ public:
+     std::string save_path;
+     ntr::Runtime* rt = nullptr;
+ 
++    // Rollback test (NTR_STATE_TEST=N,M[,R]): save the machine at frame N, record M frames of state hashes, load,
++    // run them again and compare; R rounds (each one M frames later).
++    struct StateTest {
++        uint64_t n = 0, m = 0;
++        int rounds = 1, round = 0;
++        int phase = 0;  // 0 waiting, 1 recording, 2 replaying
++        ntr::Runtime::StatePtr st;
++        std::map<uint64_t, uint64_t> hashes;
++        int mismatches = 0, first_bad = -1;
++        double save_ms = 0, load_ms = 0;
++        std::chrono::steady_clock::time_point load_t0;
++    } test;
++
++    void state_test(const ntr::Frame& f) {
++        if (!test.n) return;
++        if (test.phase == 0 && frame == test.n) {
++            if (!test.st) test.st = rt->new_state();
++            const auto t0 = std::chrono::steady_clock::now();
++            const bool restored = rt->save_state(*test.st);
++            if (!restored) {
++                test.save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++                test.phase = 1;
++                test.hashes.clear();
++                std::fprintf(stderr, "state test: saved at frame %llu (%.2f ms, %u KB of melonDS state)\n",
++                             (unsigned long long)frame, test.save_ms, 0u);
++            } else {
++                test.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - test.load_t0).count();
++                frame = test.n;  // back in frame N
++                test.phase = 2;
++                test.mismatches = 0;
++                test.first_bad = -1;
++                std::fprintf(stderr, "state test: loaded, back at frame %llu (%.2f ms)\n", (unsigned long long)frame, test.load_ms);
++            }
++            return;
++        }
++        if (test.phase == 1 && frame > test.n) {
++            test.hashes[frame] = f.state_hash;
++            if (frame == test.n + test.m) {
++                test.load_t0 = std::chrono::steady_clock::now();
++                rt->load_state(*test.st);
++            }
++        } else if (test.phase == 2 && frame > test.n) {
++            if (test.hashes[frame] != f.state_hash) {
++                test.mismatches++;
++                if (test.first_bad < 0) test.first_bad = int(frame);
++            }
++            if (frame == test.n + test.m) {
++                std::fprintf(stderr, "state test round %d: %llu frames replayed, %d differ%s%d\n", test.round + 1,
++                             (unsigned long long)test.m, test.mismatches, test.first_bad >= 0 ? ", first at frame " : "",
++                             test.first_bad);
++                if (++test.round < test.rounds) {
++                    test.n += test.m;
++                    test.phase = 0;
++                    state_test(f);  // save again right here
++                } else {
++                    test.n = 0;
++                }
++            }
++        }
++    }
++
+     bool on_frame(const ntr::Frame& f) override {
+         ++frame;
+         if (auto it = script.find(frame); it != script.end() && rt) {
+@@ -83,6 +144,7 @@ public:
+             if (it->second.touch) rt->touch(it->second.tx, it->second.ty);
+             else rt->release_touch();
+         }
++        state_test(f);
+         if (shot_every && frame % shot_every == 0 && f.top && f.bottom) write_ppm(f);
+         if (frame % 300 == 0) std::fprintf(stderr, "frame %llu (%.2f ms emulation)\n", (unsigned long long)frame, f.emu_ms);
+         // Online: held between frames while a player's data is missing, as the app does.
+@@ -165,6 +227,10 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--perf")) options.perf = true;
+         else if (!std::strcmp(argv[i], "--trace-calls")) options.trace_calls = true;
+         else if (!std::strcmp(argv[i], "--profile")) options.profile_path = next();
++        else if (!std::strcmp(argv[i], "--dump-ram")) {  // --dump-ram FRAME PATH
++            const uint64_t fr = std::strtoull(next(), nullptr, 10);
++            options.ram_dumps.push_back({fr, next()});
++        }
+     }
+     if (rom_path.empty() || module_path.empty()) {
+         std::fprintf(stderr, "usage: kq9e-headless --rom game.nds --module libkq9e_game.so [--frames N] [--shot-every K] [--out DIR] [--script FILE]\n");
+@@ -177,6 +243,15 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     if (!script_path.empty()) host.script = load_script(script_path);
++    if (const char* t = std::getenv("NTR_STATE_TEST")) {
++        unsigned long long n = 0, m = 0;
++        int r = 1;
++        std::sscanf(t, "%llu,%llu,%d", &n, &m, &r);
++        host.test.n = n;
++        host.test.m = m;
++        host.test.rounds = std::max(1, r);
++        options.frame_hash = true;
++    }
+     if (!host.save_path.empty()) {
+         std::ifstream s(host.save_path, std::ios::binary);
+         options.save_data.assign(std::istreambuf_iterator<char>(s), std::istreambuf_iterator<char>());
+diff --git a/runtime/include/ntr/runtime.hpp b/runtime/include/ntr/runtime.hpp
+index 589753b..164896f 100644
+--- a/runtime/include/ntr/runtime.hpp
++++ b/runtime/include/ntr/runtime.hpp
+@@ -157,6 +157,23 @@ public:
+     // the current one, its 3D blended between the game's last two scenes. Returns a GL texture laid out like
+     // Frame::gl_texture (valid until the next call), or 0 when the current frame is the one to show.
+     virtual unsigned render_between(double x) = 0;
++
++    // Rollback (online play): the whole machine at a frame boundary, kept in memory and loaded back later. Only
++    // from Host::on_frame. Not available everywhere (states_supported()).
++    struct State;
++    struct StateDeleter {
++        void operator()(State* s) const;
++    };
++    using StatePtr = std::unique_ptr<State, StateDeleter>;
++    virtual bool states_supported() const { return false; }
++    virtual StatePtr new_state() { return nullptr; }
++    // Like setjmp: returns false when it saved; returns true again, later, when load_state() put the machine back
++    // to this point (on_frame continues from here, in the frame the state was saved in).
++    virtual bool save_state(State&) { return false; }
++    // Does not return: execution continues in the save_state() that made the state.
++    virtual void load_state(const State&) {}
++    // Guest threads that end are kept this many frames (a state that old can still be loaded). 0: freed at once.
++    virtual void set_state_window(int frames) { (void)frames; }
+ };
+ 
+ // The message of the last fatal error ("" if there was none). A crash report quotes it: the log may not have it yet.
+diff --git a/runtime/src/fiber.cpp b/runtime/src/fiber.cpp
+index 68452ff..a9b80a1 100644
+--- a/runtime/src/fiber.cpp
++++ b/runtime/src/fiber.cpp
+@@ -44,18 +44,24 @@ void fiber_destroy(Fiber* f) {
+     delete f;
+ }
+ 
++bool fiber_images_supported() { return false; }  // (OS fibers keep their context to themselves)
++void fiber_save(const Fiber*, FiberImage&) {}
++void fiber_load(Fiber*, const FiberImage&) {}
++
+ }  // namespace ntr
+ 
+ #else
+ #include <ucontext.h>
+ 
+ #include <cstdint>
++#include <cstring>
+ 
+ namespace ntr {
+ 
+ struct Fiber {
+     ucontext_t ctx{};
+     void* stack = nullptr;
++    std::size_t stack_size = 0;
+     FiberEntry entry = nullptr;
+     void* arg = nullptr;
+ };
+@@ -73,6 +79,7 @@ Fiber* fiber_create(std::size_t stack_size, FiberEntry entry, void* arg) {
+     f->entry = entry;
+     f->arg = arg;
+     f->stack = std::malloc(stack_size);
++    f->stack_size = stack_size;
+     getcontext(&f->ctx);
+     f->ctx.uc_stack.ss_sp = f->stack;
+     f->ctx.uc_stack.ss_size = stack_size;
+@@ -89,5 +96,44 @@ void fiber_destroy(Fiber* f) {
+     delete f;
+ }
+ 
++static uintptr_t saved_sp(const ucontext_t& c) {
++#if defined(__x86_64__)
++    return uintptr_t(c.uc_mcontext.gregs[REG_RSP]);
++#elif defined(__aarch64__)
++    return uintptr_t(c.uc_mcontext.sp);
++#else
++    return 0;
++#endif
++}
++
++bool fiber_images_supported() {
++#if defined(__x86_64__) || defined(__aarch64__)
++    return true;
++#else
++    return false;
++#endif
++}
++
++void fiber_save(const Fiber* f, FiberImage& out) {
++    out.ctx.resize(sizeof f->ctx);
++    std::memcpy(out.ctx.data(), &f->ctx, sizeof f->ctx);
++    const uintptr_t lo = uintptr_t(f->stack), hi = lo + f->stack_size;
++    uintptr_t from = saved_sp(f->ctx);
++    from = from > lo + 256 ? from - 256 : lo;  // and the red zone below the stack pointer
++    if (!f->stack || from >= hi) {  // the thread's own stack (not ours): context only
++        out.stack.clear();
++        out.from = 0;
++        return;
++    }
++    out.from = from;
++    out.stack.resize(hi - from);
++    std::memcpy(out.stack.data(), reinterpret_cast<const void*>(from), hi - from);
++}
++
++void fiber_load(Fiber* f, const FiberImage& in) {
++    std::memcpy(&f->ctx, in.ctx.data(), sizeof f->ctx);
++    if (in.from) std::memcpy(reinterpret_cast<void*>(in.from), in.stack.data(), in.stack.size());
++}
++
+ }  // namespace ntr
+ #endif
+diff --git a/runtime/src/fiber.hpp b/runtime/src/fiber.hpp
+index cf7e4f1..52ab3e3 100644
+--- a/runtime/src/fiber.hpp
++++ b/runtime/src/fiber.hpp
+@@ -3,6 +3,8 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstdint>
++#include <vector>
+ 
+ namespace ntr {
+ 
+@@ -17,4 +19,15 @@ void fiber_switch(Fiber* from, Fiber* to);
+ // Frees a fiber that is not running.
+ void fiber_destroy(Fiber* f);
+ 
++// Rollback: a suspended fiber's saved context and the used part of its stack, restored in place later (same
++// addresses, so pointers into the stack stay valid). Only where the fiber implementation exposes them.
++struct FiberImage {
++    std::vector<uint8_t> ctx;
++    std::vector<uint8_t> stack;  // [from, top) of the fiber's stack
++    uintptr_t from = 0;
++};
++bool fiber_images_supported();
++void fiber_save(const Fiber* f, FiberImage& out);
++void fiber_load(Fiber* f, const FiberImage& in);
++
+ }  // namespace ntr
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index 042a264..6abe67e 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -28,6 +28,9 @@
+ #include "ntr/rom.hpp"
+ #include "runtime_internal.hpp"
+ 
++#include <type_traits>
++#include "Savestate.h"
++
+ namespace ntr {
+ 
+ using melonDS::CPUExecuteMode;
+@@ -397,6 +400,14 @@ void RuntimeImpl::advance() {
+ void RuntimeImpl::end_frame() {
+     melonDS::NDS& n = *nds;
+     frames_++;
++    for (auto it = fiber_graveyard_.begin(); it != fiber_graveyard_.end();) {  // rollback: older than any state now
++        if (frames_ > it->second + uint64_t(state_window_) + 2) {
++            fiber_destroy(it->first);
++            it = fiber_graveyard_.erase(it);
++        } else {
++            ++it;
++        }
++    }
+     const auto emulated_until = std::chrono::steady_clock::now();
+ 
+     int avail = n.SPU.GetOutputSize();
+@@ -412,7 +423,12 @@ void RuntimeImpl::end_frame() {
+     if (options.dump_at_frame && frames_ == options.dump_at_frame) dump_state();
+     for (const auto& d : options.ram_dumps) {
+         if (d.first != frames_) continue;
+-        if (FILE* f = std::fopen(d.second.c_str(), "wb")) {
++        std::string path = d.second;  // a frame run again after a state was loaded: a second file
++        if (FILE* e = std::fopen(path.c_str(), "rb")) {
++            std::fclose(e);
++            path += ".2";
++        }
++        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+             std::fwrite(n.MainRAM, 1, size_t(n.MainRAMMask) + 1, f);
+             std::fclose(f);
+         }
+@@ -452,6 +468,31 @@ void RuntimeImpl::end_frame() {
+         const std::vector<uint8_t> save = vnand::take_save();
+         host.on_save(save.data(), save.size());
+     }
++    // Debugging rollback (NTR_STATE_DUMP=frame[,frame...]): melonDS's whole state at those frames (a frame run again
++    // after a load writes a second file).
++    if (static const char* sd = std::getenv("NTR_STATE_DUMP"); sd) {
++        for (const char* p = sd; *p;) {
++            const uint64_t want = std::strtoull(p, nullptr, 10);
++            if (want == frames_) {
++                std::vector<uint8_t> buf(40u * 1024 * 1024);
++                melonDS::Savestate st(buf.data(), u32(buf.size()), true);
++                nds->melonDS::NDS::DoSavestate(&st);
++                std::string path = "/tmp/state_" + std::to_string(want) + ".bin";
++                if (FILE* e = std::fopen(path.c_str(), "rb")) {
++                    std::fclose(e);
++                    path += ".2";
++                }
++                if (FILE* f = std::fopen(path.c_str(), "wb")) {
++                    std::fwrite(buf.data(), 1, st.Length(), f);
++                    std::fwrite(&cpu, 1, sizeof cpu, f);
++                    std::fclose(f);
++                }
++            }
++            p = std::strchr(p, ',');
++            if (!p) break;
++            p++;
++        }
++    }
+     nitro::run_frame_hook(&cpu);
+     if (!host.on_frame(frame)) {
+         quit_ = true;
+@@ -916,13 +957,191 @@ void RuntimeImpl::cleanup_dead_fibers() {
+     for (u32 i = 0; i < fibers_.size(); i++) {
+         GuestFiber& f = fibers_[i];
+         if (!f.alive && f.fiber && i != current_fiber_) {
+-            fiber_destroy(f.fiber);
++            // With rollback, a saved state may still need this fiber: it is freed once older than the window.
++            if (state_window_ > 0) fiber_graveyard_.push_back({f.fiber, frames_});
++            else fiber_destroy(f.fiber);
+             f.fiber = nullptr;
+             f.lr_ring.reset();
+         }
+     }
+ }
+ 
++// ---- rollback: saving and loading the whole machine ----
++
++void ntr::Runtime::StateDeleter::operator()(State* s) const { delete s; }
++
++bool RuntimeImpl::states_supported() const { return fiber_images_supported(); }
++
++ntr::Runtime::StatePtr RuntimeImpl::new_state() { return StatePtr(new State); }
++
++void RuntimeImpl::state_main(void* arg) {
++    RuntimeImpl* self = static_cast<RuntimeImpl*>(arg);
++    while (true) {
++        Fiber* back = self->state_caller_;
++        if (self->state_task_ == StateTask::Save) {
++            self->do_save(*self->state_save_);
++        } else if (self->state_task_ == StateTask::Load) {
++            self->do_load(*self->state_load_);
++            back = self->fibers_[self->current_fiber_].fiber;  // the fiber that saved the state, inside save_state
++        }
++        self->state_task_ = StateTask::None;
++        fiber_switch(self->state_fiber_, back);
++    }
++}
++
++bool RuntimeImpl::save_state(State& s) {
++    if (!states_supported()) return false;
++    if (!state_fiber_) state_fiber_ = fiber_create(256 * 1024, &RuntimeImpl::state_main, this);
++    state_task_ = StateTask::Save;
++    state_save_ = &s;
++    state_restored_ = false;
++    state_caller_ = fibers_[current_fiber_].fiber;
++    fiber_switch(state_caller_, state_fiber_);
++    // Here after saving, or (much) later after load_state() put this fiber back.
++    const bool restored = state_restored_;
++    state_restored_ = false;
++    return restored;
++}
++
++void RuntimeImpl::load_state(const State& s) {
++    if (!s.valid || !states_supported()) return;
++    state_task_ = StateTask::Load;
++    state_load_ = &s;
++    state_caller_ = fibers_[current_fiber_].fiber;
++    fiber_switch(state_caller_, state_fiber_);
++    fatal("load_state returned");
++}
++
++namespace {
++double ms_since(std::chrono::steady_clock::time_point t) {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
++}
++}  // namespace
++
++void RuntimeImpl::do_save(State& s) {
++    static const bool trace = std::getenv("NTR_STATE_TRACE") != nullptr;
++    const auto t0 = std::chrono::steady_clock::now();
++    // melonDS (into a buffer kept between saves: no allocation per frame)
++    if (s.nds.size() < 40u * 1024 * 1024) s.nds.resize(40u * 1024 * 1024);
++    {
++        melonDS::Savestate st(s.nds.data(), u32(s.nds.size()), true);
++        nds->melonDS::NDS::DoSavestate(&st);  // (DSi.h declares its own without a body; NDS calls DoSavestateExtra)
++        if (st.Error) fatal("rollback: the machine does not fit the state buffer");
++        s.nds_len = st.Length();
++        s.arm9_shift = nds->ARM9ClockShift;
++        s.arm9_ts = nds->ARM9Timestamp;
++        s.arm9_target = nds->ARM9Target;
++    }
++    const double t_nds = ms_since(t0);
++    s.cpu = cpu;
++    std::memcpy(s.bank_usr, bank_usr_, sizeof bank_usr_);
++    std::memcpy(s.bank_fiq, bank_fiq_, sizeof bank_fiq_);
++    std::memcpy(s.bank_svc, bank_svc_, sizeof bank_svc_);
++    std::memcpy(s.bank_abt, bank_abt_, sizeof bank_abt_);
++    std::memcpy(s.bank_irq, bank_irq_, sizeof bank_irq_);
++    std::memcpy(s.bank_und, bank_und_, sizeof bank_und_);
++    std::memcpy(s.fiq_usr, fiq_usr_, sizeof fiq_usr_);
++    s.fibers.resize(fibers_.size());
++    for (size_t i = 0; i < fibers_.size(); i++) {
++        const GuestFiber& f = fibers_[i];
++        State::FiberState& o = s.fibers[i];
++        o.fiber = f.fiber;
++        o.start_pc = f.start_pc;
++        o.alive = f.alive;
++        o.saved = f.saved;
++        o.lr_depth = f.lr_depth;
++        if (f.lr_ring) o.lr_ring.assign(f.lr_ring.get(), f.lr_ring.get() + NTR_LR_RING);
++        else o.lr_ring.clear();
++        if (f.fiber) fiber_save(f.fiber, o.image);
++    }
++    s.current_fiber = current_fiber_;
++    s.buttons = buttons_;
++    s.presses = presses_;
++    static_assert(std::is_trivially_copyable_v<InputLatch>);
++    s.latch.resize(sizeof latch_);
++    std::memcpy(s.latch.data(), &latch_, sizeof latch_);
++    s.keys_read = keys_read_;
++    s.frames_unread = frames_unread_;
++    s.touch_x = touch_x_;
++    s.touch_y = touch_y_;
++    s.frames = frames_;
++    s.valid = true;
++    if (trace) {
++        size_t stack = 0;
++        for (const auto& f : s.fibers) stack += f.image.stack.size();
++        log("state save: melonDS %u KB %.2f ms, total %.2f ms, %zu fibers %zu KB of stack\n", s.nds_len / 1024, t_nds,
++            ms_since(t0), s.fibers.size(), stack / 1024);
++    }
++}
++
++void RuntimeImpl::do_load(const State& s) {
++    static const bool trace = std::getenv("NTR_STATE_TRACE") != nullptr;
++    const auto t0 = std::chrono::steady_clock::now();
++    {
++        melonDS::Savestate st(const_cast<uint8_t*>(s.nds.data()), s.nds_len, false);
++        nds->melonDS::NDS::DoSavestate(&st);  // (DSi.h declares its own without a body; NDS calls DoSavestateExtra)
++        if (st.Error) fatal("rollback: a saved state did not load");
++        if (nds->ARM9ClockShift != s.arm9_shift) {  // (see State::arm9_shift)
++            nds->ARM9ClockShift = s.arm9_shift;
++            nds->ARM9.UpdateRegionTimings(0x00000, 0x100000);
++        }
++        nds->ARM9Timestamp = s.arm9_ts;
++        nds->ARM9Target = s.arm9_target;
++    }
++    if (trace) log("state load: melonDS %.2f ms\n", ms_since(t0));
++    // Fibers made after the state are not in it: free them (every fiber is suspended; this runs on the helper's own
++    // stack). Fibers that ended since come back from the graveyard.
++    for (GuestFiber& f : fibers_) {
++        if (!f.fiber) continue;
++        bool kept = false;
++        for (const State::FiberState& o : s.fibers) kept |= o.fiber == f.fiber;
++        if (!kept) fiber_destroy(f.fiber);
++        f.fiber = nullptr;
++    }
++    for (auto it = fiber_graveyard_.begin(); it != fiber_graveyard_.end();) {
++        bool in_state = false;
++        for (const State::FiberState& o : s.fibers) in_state |= o.fiber == it->first;
++        it = in_state ? fiber_graveyard_.erase(it) : std::next(it);
++    }
++    fibers_.resize(s.fibers.size());
++    for (size_t i = 0; i < s.fibers.size(); i++) {
++        const State::FiberState& o = s.fibers[i];
++        GuestFiber& f = fibers_[i];
++        f.fiber = o.fiber;
++        f.start_pc = o.start_pc;
++        f.alive = o.alive;
++        f.saved = o.saved;
++        f.lr_depth = o.lr_depth;
++        if (o.lr_ring.empty()) f.lr_ring.reset();
++        else {
++            if (!f.lr_ring) f.lr_ring.reset(new u32[NTR_LR_RING]());
++            std::memcpy(f.lr_ring.get(), o.lr_ring.data(), NTR_LR_RING * sizeof(u32));
++        }
++        if (o.fiber) fiber_load(o.fiber, o.image);
++    }
++    current_fiber_ = s.current_fiber;
++    cpu = s.cpu;
++    cpu.lr_ring = fibers_[current_fiber_].lr_ring ? fibers_[current_fiber_].lr_ring.get() : cpu.lr_ring;
++    std::memcpy(bank_usr_, s.bank_usr, sizeof bank_usr_);
++    std::memcpy(bank_fiq_, s.bank_fiq, sizeof bank_fiq_);
++    std::memcpy(bank_svc_, s.bank_svc, sizeof bank_svc_);
++    std::memcpy(bank_abt_, s.bank_abt, sizeof bank_abt_);
++    std::memcpy(bank_irq_, s.bank_irq, sizeof bank_irq_);
++    std::memcpy(bank_und_, s.bank_und, sizeof bank_und_);
++    std::memcpy(fiq_usr_, s.fiq_usr, sizeof fiq_usr_);
++    buttons_ = s.buttons;
++    presses_ = s.presses;
++    std::memcpy(&latch_, s.latch.data(), sizeof latch_);
++    keys_read_ = s.keys_read;
++    frames_unread_ = s.frames_unread;
++    touch_x_ = s.touch_x;
++    touch_y_ = s.touch_y;
++    frames_ = s.frames;
++    map_pages();  // memory banking may differ (VRAM, WRAM)
++    state_restored_ = true;
++    if (trace) log("state load: %.2f ms\n", ms_since(t0));
++}
++
+ int RuntimeImpl::run() {
+     root_fiber_ = fiber_init_thread();
+     fibers_[0].fiber = fiber_create(1u << 20, &RuntimeImpl::fiber_main, this);
+diff --git a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+index c85beb6..230022b 100644
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -57,6 +57,37 @@ struct GuestFiber {
+     u32 lr_depth = 0;
+ };
+ 
++}  // namespace ntr
++
++// A saved machine (see Runtime::save_state).
++struct ntr::Runtime::State {
++    std::vector<uint8_t> nds;  // melonDS's savestate
++    uint32_t nds_len = 0;
++    // The ARM9 clock as the runtime set it (set_cpu_speed): melonDS's DSi loader resets it from SCFG_CLOCK9.
++    uint32_t arm9_shift = 0;
++    uint64_t arm9_ts = 0, arm9_target = 0;
++    NtrCpu cpu{};
++    uint32_t bank_usr[2], bank_fiq[8], bank_svc[3], bank_abt[3], bank_irq[3], bank_und[3], fiq_usr[5];
++    struct FiberState {
++        ntr::Fiber* fiber = nullptr;
++        uint32_t start_pc = 0;
++        bool alive = false, saved = false;
++        std::vector<uint32_t> lr_ring;
++        uint32_t lr_depth = 0;
++        ntr::FiberImage image;
++    };
++    std::vector<FiberState> fibers;
++    uint32_t current_fiber = 0;
++    uint32_t buttons = 0, presses = 0;
++    std::vector<uint8_t> latch;
++    bool keys_read = false;
++    int frames_unread = 0, touch_x = -1, touch_y = -1;
++    uint64_t frames = 0;
++    bool valid = false;
++};
++
++namespace ntr {
++
+ [[noreturn]] void fatal(const char* fmt, ...);
+ void log(const char* fmt, ...);
+ 
+@@ -74,6 +105,11 @@ public:
+     void set_fast_cart(bool on) override;
+     void set_cpu_speed(int multiplier) override { pending_cpu_speed_ = multiplier; }
+     unsigned render_between(double x) override;
++    bool states_supported() const override;
++    StatePtr new_state() override;
++    bool save_state(State& s) override;
++    void load_state(const State& s) override;
++    void set_state_window(int frames) override { state_window_ = frames; }
+ 
+     // ---- services for recompiled code ----
+     u32 bus_read32(u32 a);
+@@ -163,6 +199,19 @@ private:
+ 
+     std::vector<GuestFiber> fibers_;
+     u32 current_fiber_ = 0;
++    // Rollback: a helper fiber copies the machine while every guest fiber is suspended; ended fibers wait out the
++    // state window before they are freed (frame they ended in).
++    Fiber* state_fiber_ = nullptr;
++    enum class StateTask { None, Save, Load } state_task_ = StateTask::None;
++    State* state_save_ = nullptr;
++    const State* state_load_ = nullptr;
++    Fiber* state_caller_ = nullptr;
++    bool state_restored_ = false;
++    int state_window_ = 0;
++    std::vector<std::pair<Fiber*, uint64_t>> fiber_graveyard_;
++    static void state_main(void* arg);
++    void do_save(State& s);
++    void do_load(const State& s);
+     Fiber* root_fiber_ = nullptr;
+     bool quit_ = false;
+     int exit_code_ = 0;
+diff --git a/third_party/README.md b/third_party/README.md
+index 1c4ccdb..d944597 100644
+--- a/third_party/README.md
++++ b/third_party/README.md
+@@ -35,3 +35,8 @@ Online play points the game's Wi-Fi Connection code at the community's revival s
+ 
+ Developer-only tools (not shipped): [ds-decomp (dsd)](https://github.com/AetiasHax/ds-decomp) (MIT),
+ [objdiff](https://github.com/encounter/objdiff) (MIT/Apache-2.0), [apicula](https://github.com/scurest/apicula).
++
++`melonds-local.patch` is every change made in the `melonDS` submodule's working tree (apply it with
++`git -C third_party/melonDS apply ../melonds-local.patch` after a fresh checkout). Besides the configure-time text
++patches above, it holds: savestates that load back exactly for rollback (the DSi Wi-Fi chip's transfer in progress;
++the cartridge checksum computed once).
+diff --git a/third_party/melonds-local.patch b/third_party/melonds-local.patch
+new file mode 100644
+index 0000000..d689640
+--- /dev/null
++++ b/third_party/melonds-local.patch
+@@ -0,0 +1,190 @@
++diff --git a/src/ARM.cpp b/src/ARM.cpp
++index 3937a99..b40c354 100644
++--- a/src/ARM.cpp
+++++ b/src/ARM.cpp
++@@ -1,3 +1,4 @@
+++#include <cstdlib>
++ /*
++     Copyright 2016-2026 melonDS team
++ 
++@@ -832,6 +833,34 @@ void ARMv4::Execute()
++                     AddCycles_C();
++             }
++ 
+++            // ntr debug (NTR_ARM7_RING): the last instructions before the ARM7 leaves executable memory.
+++            {
+++                static const bool ring_on = getenv("NTR_ARM7_RING") != nullptr;
+++                if (ring_on)
+++                {
+++                    static u32 ring_pc[64], ring_in[64], ring_r[64][4];
+++                    static unsigned ring_n = 0;
+++                    static bool dumped = false;
+++                    const unsigned k = ring_n++ & 63;
+++                    ring_pc[k] = R[15] - ((CPSR & 0x20) ? 4 : 8);
+++                    ring_in[k] = CurInstr;
+++                    for (int j = 0; j < 4; j++) ring_r[k][j] = R[j];
+++                    const u32 pc = R[15];
+++                    const bool ok = pc < 0x10000 || (pc >= 0x02000000 && pc < 0x04000000);
+++                    if (!ok && !dumped)
+++                    {
+++                        dumped = true;
+++                        Log(LogLevel::Error, "ARM7 left memory: pc %08X lr %08X sp %08X cpsr %08X\n", pc, R[14], R[13], CPSR);
+++                        for (unsigned i = ring_n - 64; i != ring_n; i++)
+++                        {
+++                            const unsigned q = i & 63;
+++                            Log(LogLevel::Error, "  %08X: %08X  r0 %08X r1 %08X r2 %08X r3 %08X\n", ring_pc[q], ring_in[q],
+++                                ring_r[q][0], ring_r[q][1], ring_r[q][2], ring_r[q][3]);
+++                        }
+++                    }
+++                }
+++            }
+++
++             // TODO optimize this shit!!!
++             if (Halted)
++             {
++diff --git a/src/ARM.h b/src/ARM.h
++index 88f970b..9e27472 100644
++--- a/src/ARM.h
+++++ b/src/ARM.h
++@@ -183,6 +183,11 @@ public:
++ 
++     u32 ExceptionBase;
++ 
+++    // ntr: high-level SWI hook. Called with the SWI number before the exception is taken; returning
+++    // true skips the exception (the hook has already produced the result in the registers).
+++    bool (*SWIHook)(ARM* cpu, u32 num, void* userdata) = nullptr;
+++    void* SWIHookUserdata = nullptr;
+++
++     MemRegion CodeMem;
++ 
++ #ifdef JIT_ENABLED
++diff --git a/src/ARMInterpreter.cpp b/src/ARMInterpreter.cpp
++index a5726e5..1481ca1 100644
++--- a/src/ARMInterpreter.cpp
+++++ b/src/ARMInterpreter.cpp
++@@ -266,6 +266,7 @@ void A_MRC(ARM* cpu)
++ 
++ void A_SVC(ARM* cpu)
++ {
+++    if (cpu->SWIHook && cpu->SWIHook(cpu, (cpu->CurInstr >> 16) & 0xFF, cpu->SWIHookUserdata)) return;
++     u32 oldcpsr = cpu->CPSR;
++     cpu->CPSR &= ~0xBF;
++     cpu->CPSR |= 0x93;
++@@ -278,6 +279,7 @@ void A_SVC(ARM* cpu)
++ 
++ void T_SVC(ARM* cpu)
++ {
+++    if (cpu->SWIHook && cpu->SWIHook(cpu, cpu->CurInstr & 0xFF, cpu->SWIHookUserdata)) return;
++     u32 oldcpsr = cpu->CPSR;
++     cpu->CPSR &= ~0xBF;
++     cpu->CPSR |= 0x93;
++diff --git a/src/DSi.cpp b/src/DSi.cpp
++index 4a3f15a..0043e04 100644
++--- a/src/DSi.cpp
+++++ b/src/DSi.cpp
++@@ -149,7 +149,7 @@ void DSi::Reset()
++ 
++     bool bios9full = (crc_low[0] != ARM9iBIOSLowCRC32) || (crc_full[0] == ARM9iBIOSCRC32);
++     bool bios7full = (crc_low[1] != ARM7iBIOSLowCRC32) || (crc_full[1] == ARM7iBIOSCRC32);
++-    FullBIOSBoot = bios9full && bios7full;
+++    FullBIOSBoot = !ForceDirectBootSetup && bios9full && bios7full;
++     Log(LogLevel::Debug, "DSi: full BIOS boot = %d\n", FullBIOSBoot);
++ 
++     //ARM9.CP15Write(0x910, 0x0D00000A);
++diff --git a/src/DSi.h b/src/DSi.h
++index 58ff85c..23940be 100644
++--- a/src/DSi.h
+++++ b/src/DSi.h
++@@ -47,7 +47,7 @@ enum
++     SCFG_DSiLoaderHack = (1<<30),
++ };
++ 
++-class DSi final : public NDS
+++class DSi : public NDS
++ {
++ protected:
++     u32 GetSavestateConfig() override;
++@@ -191,6 +191,9 @@ public:
++ 
++     void SetDSPHLE(bool hle);
++ 
+++    // ntr: treat the BIOS images as incomplete (direct-boot setup) even if they don't match a known dump.
+++    bool ForceDirectBootSetup = false;
+++
++ private:
++     bool FullBIOSBoot;
++ 
++diff --git a/src/DSi_NWifi.cpp b/src/DSi_NWifi.cpp
++index 27feac1..d6e0011 100644
++--- a/src/DSi_NWifi.cpp
+++++ b/src/DSi_NWifi.cpp
++@@ -272,6 +272,14 @@ void DSi_NWifi::DoSavestate(Savestate* file)
++ 
++     file->Var64(&BeaconTimer);
++     file->Var32(&ConnectionStatus);
+++
+++    // (fsr: a transfer in progress, and flags, so that a state saved mid-transfer replays the same; rollback)
+++    file->Var32(&TransferCmd);
+++    file->Var32(&TransferAddr);
+++    file->Var32(&RemSize);
+++    file->VarBool(&IRQ);
+++    file->VarBool(&SendBSSInfo);
+++    file->VarArray(LANBuffer, sizeof(LANBuffer));
++ }
++ 
++ 
++diff --git a/src/NDSCart.cpp b/src/NDSCart.cpp
++index 35394c9..e197f94 100644
++--- a/src/NDSCart.cpp
+++++ b/src/NDSCart.cpp
++@@ -341,6 +341,15 @@ void NDSCartSlot::DecryptSecureArea(u8* out) noexcept
++ 
++     memcpy(out, &cartrom[arm9base], 0x800);
++ 
+++    // ntr: a dump whose secure area is already decrypted (no ARM7 BIOS key table needed) is used as it is.
+++    if (!strncmp((const char*)out, "encryObj", 8) || (*(u32*)&out[0] == 0xE7FFDEFF && *(u32*)&out[4] == 0xE7FFDEFF))
+++    {
+++        Log(LogLevel::Info, "Secure area already decrypted\n");
+++        *(u32*)&out[0] = 0xE7FFDEFF;
+++        *(u32*)&out[4] = 0xE7FFDEFF;
+++        return;
+++    }
+++
++     Key1_InitKeycode(false, gamecode, 2, 2);
++     Key1_Decrypt((u32*)&out[0]);
++ 
++diff --git a/src/NDSCart/CartCommon.cpp b/src/NDSCart/CartCommon.cpp
++index c7256b4..ec4efc6 100644
++--- a/src/NDSCart/CartCommon.cpp
+++++ b/src/NDSCart/CartCommon.cpp
++@@ -60,6 +60,8 @@ CartCommon::~CartCommon() = default;
++ 
++ u32 CartCommon::Checksum() const
++ {
+++    // (fsr: the ROM never changes; computed once, as rollback saves the machine every frame)
+++    if (ChecksumCache) return ChecksumCache;
++     const NDSHeader& header = GetHeader();
++     u32 crc = CRC32(ROM.get(), 0x40);
++ 
++@@ -72,7 +74,8 @@ u32 CartCommon::Checksum() const
++         crc = CRC32(&ROM[header.DSiARM7iROMOffset], header.DSiARM7iSize, crc);
++     }
++ 
++-    return crc;
+++    ChecksumCache = crc ? crc : 1;
+++    return ChecksumCache;
++ }
++ 
++ void CartCommon::Reset()
++diff --git a/src/NDSCart/CartCommon.h b/src/NDSCart/CartCommon.h
++index 1a51278..d040b46 100644
++--- a/src/NDSCart/CartCommon.h
+++++ b/src/NDSCart/CartCommon.h
++@@ -56,6 +56,7 @@ public:
++ 
++     [[nodiscard]] u32 Type() const { return CartType; };
++     [[nodiscard]] u32 Checksum() const;
+++    mutable u32 ChecksumCache = 0;
++ 
++     virtual void Reset();
++     virtual void SetupDirectBoot(const std::string& romname, NDS& nds);
