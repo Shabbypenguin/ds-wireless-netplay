@@ -205,7 +205,8 @@ public:
     Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; }
 
     // The delay a group made now gets: the two players furthest from the relay set the worst one-way trip
-    // (A -> relay -> B is about half of each one's round trip), plus 2 frames for jitter and the frame in flight.
+    // (A -> relay -> B is about half of each one's round trip), plus 1 frame for jitter (a packet later than that
+    // holds the game for a moment, it does not break anything).
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
         std::vector<int> p;
@@ -214,7 +215,7 @@ public:
         if (p.empty()) return 4;
         std::sort(p.rbegin(), p.rend());
         const int one_way = (p[0] + (p.size() > 1 ? p[1] : p[0])) / 2;
-        return std::clamp(int((one_way * 60 + 999) / 1000) + 2, 2, 12);
+        return std::clamp(int((one_way * 60 + 999) / 1000) + 1, 2, 12);
     }
 
     std::string seat_name(int seat) const {

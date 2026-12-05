@@ -89,6 +89,7 @@ bool NetClient::blacked_out() const {
 bool NetClient::new_socket() {
     const intptr_t s = intptr_t(::socket(family_, SOCK_DGRAM, IPPROTO_UDP));
     if (s < 0) return false;
+    stop_rx();
 #ifdef _WIN32
     u_long nb = 1;
     ioctlsocket(SOCKET(s), FIONBIO, &nb);
@@ -97,7 +98,46 @@ bool NetClient::new_socket() {
 #endif
     if (sock_ >= 0) close_socket(sock_);
     sock_ = s;
+    start_rx();
     return true;
+}
+
+void NetClient::start_rx() {
+    rx_stop_ = false;
+    rx_ = std::thread([this] { rx_loop(); });
+}
+
+void NetClient::stop_rx() {
+    if (!rx_.joinable()) return;
+    rx_stop_ = true;
+    rx_.join();
+}
+
+void NetClient::rx_loop() {
+    const intptr_t s = sock_;
+    uint8_t buf[kMaxPacket + 64];
+    while (!rx_stop_) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(socket_t(s), &fds);
+        timeval tv{0, 50000};
+        if (::select(int(s) + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        while (true) {
+            const auto n = ::recvfrom(socket_t(s), reinterpret_cast<char*>(buf), int(sizeof buf), 0, nullptr, nullptr);
+            if (n <= 0) break;
+            if (blacked_out()) continue;
+            last_recv_ms_ = now_ms();
+            if (buf[0] == kPing && n >= 5 && lag_ms_ == 0) {  // answer now (test lag goes through poll() instead)
+                const uint8_t pong[5] = {kPong, buf[1], buf[2], buf[3], buf[4]};
+                ::sendto(socket_t(s), reinterpret_cast<const char*>(pong), 5, 0,
+                         reinterpret_cast<const sockaddr*>(addr_.data()), socklen_t(addr_len_));
+                continue;
+            }
+            std::lock_guard<std::mutex> l(rx_m_);
+            rx_q_.emplace_back(buf, buf + n);
+            if (rx_q_.size() > 4096) rx_q_.pop_front();
+        }
+    }
 }
 
 void NetClient::close() {
@@ -105,6 +145,7 @@ void NetClient::close() {
     leave();
     for (auto& d : delayed_) send_now(d.second);
     delayed_.clear();
+    stop_rx();
     close_socket(sock_);
     sock_ = -1;
     rooms_.clear();
@@ -207,17 +248,21 @@ void NetClient::tick() {
     if (state_ == RoomState::Joined && t - last_send_ms_ > 1000) send_raw({kKeepalive});
 }
 
-uint64_t NetClient::silent_ms() const { return sock_ >= 0 ? now_ms() - last_recv_ms_ : 0; }
+uint64_t NetClient::silent_ms() const { return sock_ >= 0 ? now_ms() - last_recv_ms_.load() : 0; }
 
 bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
     if (sock_ < 0) return false;
     tick();
-    uint8_t buf[kMaxPacket + 64];
+    std::vector<uint8_t> pkt;
     while (true) {
-        const auto n = ::recvfrom(socket_t(sock_), reinterpret_cast<char*>(buf), int(sizeof buf), 0, nullptr, nullptr);
-        if (n <= 0) return false;
-        if (blacked_out()) continue;
-        last_recv_ms_ = now_ms();
+        {
+            std::lock_guard<std::mutex> l(rx_m_);
+            if (rx_q_.empty()) return false;
+            pkt = std::move(rx_q_.front());
+            rx_q_.pop_front();
+        }
+        const uint8_t* buf = pkt.data();
+        const auto n = long(pkt.size());
         Reader r(buf, size_t(n));
         switch (r.u8()) {
         case kDataFrom:
