@@ -48,14 +48,16 @@ struct Seat {
     std::string name;
     uint64_t last_ms = 0;
     uint64_t token = 0;  // the client's: rejoining with it (from any address) gets this seat back
-    // Ping: the relay asks every second; the seat's ping is the worst of the last 10 answers.
+    // Ping: the relay asks every second; the seat's ping is a high-typical one of the last 10 answers (the 8th of 10
+    // from the lowest): one spike does not raise everyone's input delay (a late packet only pauses the game briefly).
     uint32_t ping_token = 0;
     uint64_t ping_sent_ms = 0;
     std::vector<uint16_t> pings;
     uint16_t ping_ms() const {
-        uint16_t m = 0;
-        for (uint16_t p : pings) m = std::max(m, p);
-        return pings.empty() ? 0xFFFF : m;
+        if (pings.empty()) return 0xFFFF;
+        std::vector<uint16_t> s = pings;
+        std::sort(s.begin(), s.end());
+        return s[std::min(s.size() - 1, s.size() * 8 / 10)];
     }
 };
 

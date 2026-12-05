@@ -3,8 +3,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -72,6 +75,14 @@ private:
     void send_join();
     void tick();
     bool new_socket();
+    // A thread receives (so the relay's pings are answered at once, not at the next frame); poll() takes the rest.
+    void start_rx();
+    void stop_rx();
+    void rx_loop();
+    std::thread rx_;
+    std::atomic<bool> rx_stop_{false};
+    std::mutex rx_m_;
+    std::deque<std::vector<uint8_t>> rx_q_;
 
     intptr_t sock_ = -1;
     std::array<uint8_t, 32> addr_{};
@@ -87,7 +98,8 @@ private:
     std::array<std::string, kMaxSeats> names_;
     std::vector<RoomInfo> rooms_;
     uint64_t rooms_ms_ = 0;
-    uint64_t last_send_ms_ = 0, last_join_ms_ = 0, last_recv_ms_ = 0;
+    uint64_t last_send_ms_ = 0, last_join_ms_ = 0;
+    std::atomic<uint64_t> last_recv_ms_{0};
     std::array<int, kMaxSeats> pings_{-1, -1, -1, -1};
     std::array<int, kMaxSeats> away_{};
     uint64_t token_ = 0;
