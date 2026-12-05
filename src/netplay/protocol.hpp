@@ -34,8 +34,11 @@ enum RelayType : uint8_t {
     kStatus = 13,    // client: u8 room status (shown in the room list)
     kKick = 14,      // client (room host only): u8 seat; the relay removes that player (kRefused kKicked to them)
     kDataTo = 15,    // client: u8 seat mask, payload: like kData but only for those seats (the rest are reached directly)
-    kPeers = 16,     // relay: u32 room key, then per seat: public endpoint, local endpoint (see Endpoint), every second
+    kPeers = 16,     // relay: u32 room key, then per seat: public endpoint, local endpoint (see Endpoint), every second;
+                     // empty for seats that (or when the receiver) do not allow direct connections (kDirect)
     kLocalAddr = 17, // client: Endpoint: its address on its own network (for players behind the same router)
+    kDirect = 18,    // client: u8 1 = allow direct connections. A player's addresses (kPeers) are only shared with players
+                     // who allow them too; without this (old clients, or 0) they are never shared.
 };
 
 // Packets sent straight between players (not through the relay), once the relay has told them where the others are.

@@ -1715,6 +1715,7 @@ void rollback_attach(ntr::Runtime* rt) {
     svc().rb_capable = rt && rt->states_supported();
     if (svc().rb_capable) rt->set_state_window(int(g_ring.size()) + 2);
 }
+void set_direct(bool on) { svc().net.set_direct(on); }
 void set_rollback(bool on) {
     Service& s = svc();
     if (on) {

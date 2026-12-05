@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <random>
 
@@ -75,6 +76,7 @@ bool NetClient::open(const std::string& host, uint16_t port) {
     last_recv_ms_ = now_ms();
     open_ms_ = now_ms();
     no_direct_ = std::getenv("FSR_NET_NO_DIRECT") != nullptr;
+    if (std::getenv("FSR_NET_DIRECT")) allow_direct_ = true;  // testing (the app sets it from its settings)
     if (const char* b = std::getenv("FSR_NET_BLACKOUT")) {
         blackout_from_ = open_ms_ + uint64_t(std::atof(b) * 1000);
         if (const char* comma = std::strchr(b, ',')) blackout_to_ = blackout_from_ + uint64_t(std::atof(comma + 1) * 1000);
@@ -172,7 +174,10 @@ void NetClient::rx_loop() {
                 }
             } else {
                 // Straight from another player: only with this room's key.
-                if (no_direct_ || n < 6 || buf[0] < kP2PProbe || buf[0] > kP2PData) continue;
+                if (n < 6 || buf[0] < kP2PProbe || buf[0] > kP2PData) continue;
+                // Direct turned off: no answers (the other side falls back to the relay), but game data still in
+                // flight is taken (it would be lost otherwise; the sender knows this address already).
+                if (direct_off() && buf[0] != kP2PData) continue;
                 uint32_t key;
                 std::memcpy(&key, buf + 2, 4);
                 if (!room_key_ || key != room_key_.load()) continue;
@@ -211,8 +216,19 @@ int NetClient::to_sockaddr(const Endpoint& e, std::array<uint8_t, 32>& out) cons
     return int(sizeof(sockaddr_in6));
 }
 
-// Our address on our own network (for players behind the same router, where the public address may not loop back).
+// Tells the relay whether this player allows direct connections; if so, also our address on our own network (for
+// players behind the same router, where the public address may not loop back).
 void NetClient::send_local_addr() {
+    {
+        Writer d;
+        d.u8(kDirect);
+        d.u8(allow_direct_ ? 1 : 0);
+        send_raw(d.b);
+    }
+    if (!allow_direct_) {
+        sent_local_ = true;
+        return;
+    }
     sockaddr_storage me{};
     socklen_t len = sizeof me;
     if (::getsockname(socket_t(sock_), reinterpret_cast<sockaddr*>(&me), &len) != 0) return;
@@ -241,9 +257,17 @@ void NetClient::send_local_addr() {
     sent_local_ = true;
 }
 
+void NetClient::set_direct(bool on) {
+    if (allow_direct_ == on) return;
+    allow_direct_ = on;
+    sent_local_ = false;  // tell the relay (next tick)
+    if (!on)
+        for (Peer& p : peers_) p = Peer{};  // forget addresses and direct paths: everything goes through the relay
+}
+
 // Tries every known address of every other player; keeps working paths alive (and their round trip measured).
 void NetClient::probe_peers() {
-    if (no_direct_ || !joined() || !room_key_) return;
+    if (direct_off() || !joined() || !room_key_) return;
     const uint64_t t = now_ms();
     for (int i = 0; i < kMaxSeats; i++) {
         Peer& p = peers_[size_t(i)];
@@ -279,6 +303,14 @@ void NetClient::on_direct(const Rx& rx, int& from_seat, std::vector<uint8_t>& pa
     r.u32();  // key (checked on arrival)
     if (r.bad || seat >= kMaxSeats || seat == seat_ || !(mask_ & (1u << seat))) return;
     Peer& p = peers_[size_t(seat)];
+    if (direct_off()) {  // only data still in flight from before direct was turned off (see the receive thread)
+        if (type == kP2PData) {
+            from_seat = seat;
+            payload.assign(rx.b.begin() + 6, rx.b.end());
+            got = true;
+        }
+        return;
+    }
     if (!p.direct || !same_addr(p.addr.data(), p.addr_len, rx.from.data(), rx.from_len)) {
         p.addr = rx.from;
         p.addr_len = rx.from_len;
@@ -528,6 +560,11 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
             }
             if (r.bad || !joined()) continue;
             room_key_ = key;
+            if (static const bool dbg = std::getenv("FSR_NET_LOG") != nullptr; dbg)  // testing: who learns whose address
+                for (int i = 0; i < kMaxSeats; i++)
+                    if (i != seat_ && pub[size_t(i)].valid() && !(peers_[size_t(i)].pub == pub[size_t(i)]))
+                        std::fprintf(stderr, "net: the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
+            if (direct_off()) continue;  // not wanted: addresses are not kept (the relay sends none then anyway)
             for (int i = 0; i < kMaxSeats; i++) {
                 Peer& p = peers_[size_t(i)];
                 if (!(p.pub == pub[size_t(i)])) {  // someone else in that seat, or they moved: start over

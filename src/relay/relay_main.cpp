@@ -207,6 +207,8 @@ struct Seat {
     uint64_t last_ms = 0;
     uint64_t token = 0;  // the client's: rejoining with it (from any address) gets this seat back
     Endpoint local;      // its address on its own network, as it reported it
+    bool direct = false; // allows direct connections (kDirect): only then are its addresses shared, and only with
+                         // players who allow them too
     // Ping: the relay asks every second; the seat's ping is a high-typical one of the last 10 answers (the 8th of 10
     // from the lowest): one spike does not raise everyone's input delay (a late packet only pauses the game briefly).
     uint32_t ping_token = 0;
@@ -280,24 +282,27 @@ std::vector<uint8_t> room_packet(const Room& r, int welcome_seat) {
     return w.b;
 }
 
-// Where everyone in the room is, for direct packets: only to the room's own players.
-std::vector<uint8_t> peers_packet(const Room& r) {
+// Where the others in the room are, for direct packets: only to the room's own players, and a player's addresses
+// only when both that player and the receiver allow direct connections (an address is not shared without consent).
+std::vector<uint8_t> peers_packet(const Room& r, int to) {
     Writer w;
     w.u8(kPeers);
     w.u32(r.key);
+    const bool receiver_ok = to >= 0 && to < kMaxSeats && r.seats[to].used && r.seats[to].direct;
     for (const Seat& s : r.seats) {
-        w.endpoint(s.used ? s.addr.endpoint() : Endpoint{});
-        w.endpoint(s.used ? s.local : Endpoint{});
+        const bool share = receiver_ok && s.used && s.direct;
+        w.endpoint(share ? s.addr.endpoint() : Endpoint{});
+        w.endpoint(share ? s.local : Endpoint{});
     }
     return w.b;
 }
 
 void announce(Room& r) {
-    const auto b = room_packet(r, -1), p = peers_packet(r);
-    for (const Seat& s : r.seats)
-        if (s.used) {
-            send_to(s.addr, b);
-            send_to(s.addr, p);
+    const auto b = room_packet(r, -1);
+    for (int i = 0; i < kMaxSeats; i++)
+        if (r.seats[i].used) {
+            send_to(r.seats[i].addr, b);
+            send_to(r.seats[i].addr, peers_packet(r, i));
         }
     r.last_announce_ms = now_ms();
 }
@@ -378,7 +383,19 @@ void handle(const Addr& from, const uint8_t* p, size_t n) {
     case kLocalAddr: {
         const Endpoint e = r.endpoint();
         if (r.bad || where == g_where.end()) return;
-        g_rooms[where->second.first].seats[where->second.second].local = e;
+        Seat& st = g_rooms[where->second.first].seats[where->second.second];
+        if (st.direct) st.local = e;
+        return;
+    }
+    case kDirect: {
+        const bool on = r.u8() != 0;
+        if (r.bad || where == g_where.end()) return;
+        Room& rm = g_rooms[where->second.first];
+        Seat& st = rm.seats[where->second.second];
+        if (st.direct == on) return;
+        st.direct = on;
+        if (!on) st.local = {};
+        announce(rm);  // everyone's view of who can be reached directly changes now
         return;
     }
     case kKick: {
@@ -411,7 +428,7 @@ void handle(const Addr& from, const uint8_t* p, size_t n) {
             Room& rm = g_rooms[where->second.first];
             rm.seats[where->second.second].last_ms = now_ms();
             send_to(from, room_packet(rm, where->second.second));
-            return send_to(from, peers_packet(rm));
+            return send_to(from, peers_packet(rm, where->second.second));
         }
         const uint64_t t = now_ms();
         const bool exists = g_rooms.count(room) != 0;
@@ -435,6 +452,8 @@ void handle(const Addr& from, const uint8_t* p, size_t n) {
                     if (!st.used || st.token != token) continue;
                     g_where.erase(st.addr.key());
                     st.addr = from;
+                    st.direct = false;  // it says again (kDirect) once back
+                    st.local = {};
                     st.name = name;
                     st.last_ms = t;
                     g_where[key] = {room, i};
@@ -629,9 +648,11 @@ bool open_status() {
         port = g_status_addr.substr(colon + 1);
     }
     if (host.size() > 1 && host.front() == '[') host = host.substr(1, host.size() - 2);
+    if (host == "localhost") host = "127.0.0.1";
     addrinfo hints{}, *res = nullptr;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
+    // Numbers only: no name lookup (the static relay runs in an empty container, without the system's resolver).
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST | AI_NUMERICSERV;
     if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
     g_http = int(socket(res->ai_family, SOCK_STREAM, IPPROTO_TCP));
     int one = 1;

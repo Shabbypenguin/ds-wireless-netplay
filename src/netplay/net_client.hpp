@@ -52,6 +52,10 @@ public:
     // the relay to the rest. via_relay: always through the relay (for what must not be lost, e.g. chat).
     void send(const std::vector<uint8_t>& payload, bool via_relay = false);
     void kick(int seat);  // room host only: the relay removes that player
+    // Direct connections (off by default): when on, this player's addresses are shared (through the relay) with the
+    // others in the room who have it on too, and packets go straight between them where possible.
+    void set_direct(bool on);
+    bool direct_allowed() const { return allow_direct_; }
 
     // Direct connections: the relay tells the room's players where the others are; each tries to reach the others
     // straight (UDP hole punching). Where it works, packets skip the relay; where not, the relay carries them.
@@ -110,6 +114,8 @@ private:
     std::atomic<uint32_t> room_key_{0};
     std::atomic<int> my_seat_{-1};
     bool no_direct_ = false;  // testing: FSR_NET_NO_DIRECT=1 (as behind a router that blocks it)
+    std::atomic<bool> allow_direct_{false};  // the player's choice (default off: addresses are not shared)
+    bool direct_off() const { return no_direct_ || !allow_direct_; }
     bool sent_local_ = false;
     void probe_peers();
     void send_local_addr();
