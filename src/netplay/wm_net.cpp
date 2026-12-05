@@ -22,6 +22,9 @@
 #include <memory>
 #include <random>
 #include <thread>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <vector>
 
 #include "net_client.hpp"
@@ -57,6 +60,17 @@ constexpr uint32_t kBssTemplate[] = {
     0x00800033, 0x00000000, 0x00000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x00030021, 0x00d50003, 0x00010002, 0x00000000,
     0x00000026, 0x00010001, 0x00401345, 0x01160014, 0x003800e4,
 };
+
+// The desync check: these blocks of main RAM (game state, the same on every console) are hashed every second, in
+// kHashRegions groups; consoles compare.
+struct BlockRun {
+    uint16_t first, count;
+};
+constexpr BlockRun kDesyncBlocks[] = {
+#include "desync_blocks.inc"
+};
+constexpr int kHashRegions = 64;
+constexpr uint32_t kHashEvery = 60;  // steps
 
 // ---- helpers ----
 uint32_t rd32(NtrCpu* c, uint32_t a) { return ntr_rd32(c, a); }
@@ -121,6 +135,28 @@ public:
     std::string event;
     uint64_t wait_since = 0;
     std::string waiting_for;
+    NtrCpu* cpu = nullptr;  // for work between frames (while the game is held)
+
+    // Held between frames: the next step needs a player's data that has not come. The game is not run (it never
+    // sees the gap), the UI keeps going.
+    HoldKind hold_kind = HoldKind::None;
+    uint64_t hold_since = 0, hold_sent_ms = 0;
+    std::string hold_who;
+    int hold_left = 0;
+    uint32_t ended_session = 0;  // a group this console left: tell its host if it still counts us
+    uint32_t hosted_session = 0;  // the last group this console made: players it dropped are told so when they return
+    uint64_t drop_reply_ms = 0;
+    uint64_t bye_reply_ms = 0;
+
+    // Desync check
+    std::map<uint32_t, std::array<uint32_t, kHashRegions>> my_hashes;               // by step
+    std::map<int, std::map<uint32_t, std::array<uint32_t, kHashRegions>>> their_hashes;  // by seat, step
+    std::map<int, int> desync_strikes;
+    bool desync_warned = false;
+
+    // Room chat
+    std::deque<ChatLine> chat;
+    int chat_unread = 0;
 
     // WM state
     uint32_t status = 0, cb_buf = 0;
@@ -195,6 +231,10 @@ public:
         ds_running = ds_step_known = false;
         dead = false;
         wait_since = 0;
+        my_hashes.clear();
+        their_hashes.clear();
+        desync_strikes.clear();
+        desync_warned = false;
     }
 
     uint32_t mac_lo() const { return uint32_t(mac[0]) | uint32_t(mac[1]) << 8 | uint32_t(mac[2]) << 16 | uint32_t(mac[3]) << 24; }
@@ -281,6 +321,7 @@ public:
             reset_group();
             parent = true;
             session = uint32_t(rng()) | 1;
+            hosted_session = session;
             entry_open = true;
             state = kStParent;
             Callback cb;
@@ -463,6 +504,7 @@ public:
     }
 
     void send_bye() {
+        if (!parent && target_session) ended_session = target_session;
         Writer w;
         w.u8(kBye);
         w.u32(parent ? session : target_session);
@@ -500,6 +542,18 @@ public:
         }
         if (r.bad) return;
         p.last_ms = now_ms();
+        // A host that still counts this console in a group it left (it was away when we gave up): tell it again.
+        if (ended_session && p.session == ended_session && !(parent && p.session == session) &&
+            p.last_ms - bye_reply_ms > 500)
+            for (const Child& ch : p.children)
+                if (ch.mac == mac) {
+                    bye_reply_ms = p.last_ms;
+                    Writer w;
+                    w.u8(kBye);
+                    w.u32(ended_session);
+                    w.bytes(mac.data(), 6);
+                    net.send(w.b);
+                }
         parents[seat] = p;
     }
 
@@ -559,7 +613,9 @@ public:
         const uint32_t sess = r.u32();
         const uint8_t aid = r.u8();
         const int n = r.u8();
-        if (aid >= kMaxAids || dead || sess != (parent ? session : target_session)) return;
+        if (aid >= kMaxAids) return;
+        if (aid != 0 && sess == hosted_session && !in_my_group(sess, aid)) return;
+        if (dead || sess != (parent ? session : target_session)) return;
         if (parent)
             for (Child& ch : children)
                 if (ch.aid == aid) ch.last_ms = now_ms();
@@ -575,6 +631,30 @@ public:
                 sd.present |= uint16_t(1u << aid);
             }
         }
+    }
+
+    bool in_my_group(uint32_t sess, int aid) const {
+        if (!parent || sess != session || dead) return false;
+        for (const Child& ch : children)
+            if (ch.aid == aid) return true;
+        return false;
+    }
+
+    // A player this console's group dropped (away too long, or "Return to lobby") came back and still sends for that
+    // group: tell it (also after the game has left its multiplayer menus).
+    void drop_reply(const std::vector<uint8_t>& msg) {
+        Reader r(msg.data() + 1, msg.size() - 1);
+        const uint32_t sess = r.u32();
+        const uint8_t aid = r.u8();
+        if (r.bad || aid == 0 || aid >= kMaxAids || !hosted_session || sess != hosted_session) return;
+        if (in_my_group(sess, aid) || now_ms() - drop_reply_ms < 500) return;
+        drop_reply_ms = now_ms();
+        Writer w;
+        w.u8(kDrop);
+        w.u32(sess);
+        w.u8(uint8_t(1u << aid));
+        net.send(w.b);
+        log("told aid %d of session %08x it was dropped\n", aid, sess);
     }
 
     void on_bye(int seat, Reader& r) {
@@ -633,22 +713,25 @@ public:
         dead = true;
         RemoteParent* p = my_parent();
         event = (p ? seat_name(p->seat) : std::string("The host")) + " ended the group.";
+        ended_session = target_session;
         log("parent gone: group ends\n");
         Callback cb;
         cb.words = {{0, kApiStartConnect}, {1, 0}, {2, 9u | uint32_t(my_aid) << 16}};
         push(cb);
     }
 
+    // Players who left the room (Leave room) are gone at once; ones who went silent get kSeatHoldSeconds (the relay
+    // counts, so every console agrees) to come back.
     void watch_group() {
         if (dead) return;
-        const uint64_t t = now_ms();
         if (parent) {
             for (const Child& ch : children)
-                if ((ch.seat >= 0 && !(net.seat_mask() & (1u << ch.seat))) || t - ch.last_ms > 6000)
+                if (ch.seat >= 0 && (!(net.seat_mask() & (1u << ch.seat)) || net.seat_away(ch.seat) >= kSeatHoldSeconds))
                     return child_lost(ch, ch.seat);
         } else if (connected) {
             RemoteParent* p = my_parent();
-            if (!p || !p->alive || t - p->last_ms > 6000 || !(net.seat_mask() & (1u << p->seat))) parent_lost();
+            if (!p || !p->alive || !(net.seat_mask() & (1u << p->seat)) || net.seat_away(p->seat) >= kSeatHoldSeconds)
+                parent_lost();
         }
     }
 
@@ -658,14 +741,169 @@ public:
         while (net.poll(seat, msg)) {
             if (msg.empty()) continue;
             Reader r(msg.data() + 1, msg.size() - 1);
+            if (msg[0] == kChat) {
+                on_chat(seat, r);
+                continue;
+            }
+            if (msg[0] == kSteps) drop_reply(msg);
+            if (!wm_online || !c) continue;
             switch (msg[0]) {
             case kParentState: on_parent_state(seat, r); break;
             case kChildState: on_child_state(c, seat, r); break;
             case kSteps: on_steps(seat, r); break;
             case kBye: on_bye(seat, r); break;
+            case kDrop: on_drop(r); break;
+            case kHash: on_hash(seat, r); break;
             default: break;
             }
         }
+    }
+
+    // ---- chat ----
+    void add_chat(const std::string& who, const std::string& text, bool system) {
+        chat.push_back({who, text, system});
+        while (chat.size() > 200) chat.pop_front();
+        chat_unread++;
+    }
+
+    void on_chat(int seat, Reader& r) {
+        const int n = r.u8();
+        std::string text(size_t(n), '\0');
+        r.bytes(text.data(), size_t(n));
+        if (r.bad) return;
+        for (char& ch : text)
+            if (uint8_t(ch) < 0x20) ch = ' ';
+        add_chat(seat_name(seat), text, false);
+    }
+
+    void send_chat(const std::string& text) {
+        std::string t = text.substr(0, 200);
+        if (t.empty() || !net.joined()) return;
+        Writer w;
+        w.u8(kChat);
+        w.u8(uint8_t(t.size()));
+        w.bytes(t.data(), t.size());
+        net.send(w.b);
+        add_chat(net.seat_name(net.seat()).empty() ? name : net.seat_name(net.seat()), t, false);
+        chat_unread--;
+    }
+
+    // ---- holding the game while a player's data is missing ----
+    // AIDs whose data the next step needs and that has not come (0: the next frame can run).
+    uint16_t missing_now() {
+        if (!wm_online || !ds_running || !ds_step_known || dead || (!parent && !connected)) return 0;
+        const int32_t j = int32_t(ds_step) - ds_delay;
+        if (j < int32_t(ds_first_set)) return 0;
+        const uint16_t need = roster_at(uint32_t(j));
+        auto it = steps.find(uint32_t(j));
+        const uint16_t have = it != steps.end() ? it->second.present : 0;
+        return uint16_t(need & ~have);
+    }
+
+    void clear_hold() {
+        hold_kind = HoldKind::None;
+        hold_since = 0;
+        hold_who.clear();
+        wait_since = 0;
+    }
+
+    // Gives up on players: the host drops them from the group (the game ends its session as when a DS goes out of
+    // range); a player gives up on the group if the host is among them or this console lost the relay.
+    void give_up(uint16_t aids, bool self_lost) {
+        log("giving up on aids %x%s\n", aids, self_lost ? " (this console lost the relay)" : "");
+        if (parent) {
+            std::vector<Child> drop;
+            for (const Child& ch : children)
+                if (self_lost || (aids & (1u << ch.aid))) drop.push_back(ch);
+            for (const Child& ch : drop) child_lost(ch, ch.seat);
+        } else if (self_lost || (aids & 1u)) {
+            parent_lost();
+        }
+        clear_hold();
+    }
+
+    void return_to_lobby() {
+        const uint16_t m = missing_now();
+        if (hold_kind == HoldKind::SelfLost) return give_up(m, true);
+        Writer w;
+        w.u8(kDrop);
+        w.u32(parent ? session : target_session);
+        w.u8(uint8_t(m));
+        net.send(w.b);
+        give_up(m, false);
+    }
+
+    void on_drop(Reader& r) {
+        const uint32_t sess = r.u32();
+        const uint16_t m = r.u8();
+        if (r.bad || dead) return;
+        if (parent && sess == session) give_up(uint16_t(m & ~1u), false);
+        else if (!parent && connected && sess == target_session && (m & (1u | (1u << my_aid)))) parent_lost();
+    }
+
+    bool evaluate_hold() {
+        const uint16_t m = missing_now();
+        if (!m) {
+            clear_hold();
+            return false;
+        }
+        const uint64_t t = now_ms();
+        if (!hold_since) hold_since = t;
+        if (!wait_since) wait_since = t;
+        waiting_for = missing_names(m);
+        if (net.reconnecting() || net.silent_ms() > 2500) {
+            hold_kind = HoldKind::SelfLost;
+            hold_who.clear();
+            hold_left = kSeatHoldSeconds - int(net.silent_ms() / 1000);
+            if (hold_left <= 0) {
+                give_up(m, true);
+                return false;
+            }
+            return true;
+        }
+        int away = 0;
+        std::string who;
+        for (int a = 0; a < kMaxAids; a++) {
+            if (!(m & (1u << a))) continue;
+            const int seat = seat_of_aid(a);
+            const int s_away = seat >= 0 ? net.seat_away(seat) : int((t - hold_since) / 1000) + kAwaySeconds;
+            if (s_away <= 0) continue;
+            away = std::max(away, s_away);
+            who += (who.empty() ? "" : ", ") + seat_name(seat);
+        }
+        if (away > 0) {
+            hold_kind = HoldKind::Away;
+            hold_who = who;
+            hold_left = kSeatHoldSeconds - away;
+            if (hold_left <= 0) {
+                uint16_t gone = 0;
+                for (int a = 0; a < kMaxAids; a++)
+                    if ((m & (1u << a)) && seat_of_aid(a) >= 0 && net.seat_away(seat_of_aid(a)) >= kSeatHoldSeconds)
+                        gone |= uint16_t(1u << a);
+                give_up(gone ? gone : m, false);
+                return false;
+            }
+            return true;
+        }
+        // The player is there but slow: wait (the game slows down). A long wait with the relay still hearing them
+        // is something else: let the game see it.
+        if (t - hold_since > 10000) return false;
+        hold_kind = HoldKind::Lag;
+        hold_who = waiting_for;
+        return true;
+    }
+
+    // Between frames while held: keep the conversation going (and resend, in case packets were lost).
+    void idle() {
+        if (!cpu) return;
+        pump(cpu);
+        watch_group();
+        const uint64_t t = now_ms();
+        if (t - hold_sent_ms < 100) return;
+        hold_sent_ms = t;
+        if (ds_running && ds_step_known) send_steps();
+        if (parent) send_parent_state(cpu);
+        if (connecting) send_child_state();
     }
 
     // ---- the child's view of its parent ----
@@ -706,6 +944,8 @@ public:
                 roster = p->roster;
                 return;
             }
+        // Not in the host's list any more: it dropped this console (gave up while we were away).
+        if (connected && !dead && now_ms() - p->last_ms < 3000) parent_lost();
     }
 
     // A child hears its parent's beacon about every 200 ms: a BEACON_RECV indication with the parent's current game
@@ -829,8 +1069,119 @@ public:
         net.send(w.b);
     }
 
+    // Research (FSR_NET_BLOCKS=file): hashes of every 256-byte block of main RAM at every 60th step, to find which
+    // memory is the same on every console (the game state the desync check hashes).
+    void dump_blocks(NtrCpu* c, uint32_t step) {
+        static FILE* f = [] {
+            const char* t = std::getenv("FSR_NET_BLOCKS");  // a prefix: one file per process
+            return t ? std::fopen((std::string(t) + "_" + std::to_string(::getpid()) + ".bin").c_str(), "wb") : nullptr;
+        }();
+        if (!f) return;
+        std::fwrite(&step, 4, 1, f);
+        for (uint32_t b = 0; b < 16384; b++) {
+            const uint32_t a = 0x02000000 + b * 256;
+            const uint8_t* page = c->read_pages[a >> 12];
+            uint32_t h = 2166136261u;
+            if (page) {
+                const uint8_t* p = page + (a & 0xFFF);
+                for (int i = 0; i < 256; i++) h = (h ^ p[i]) * 16777619u;
+            } else {
+                h = 0;
+            }
+            std::fwrite(&h, 4, 1, f);
+        }
+        std::fflush(f);
+    }
+
+    std::array<uint32_t, kHashRegions> state_hashes(NtrCpu* c) const {
+        std::array<uint32_t, kHashRegions> out{};
+        static const int total = [] {
+            int n = 0;
+            for (const BlockRun& r : kDesyncBlocks) n += r.count;
+            return n;
+        }();
+        int i = 0;
+        for (const BlockRun& r : kDesyncBlocks)
+            for (int b = r.first; b < r.first + r.count; b++, i++) {
+                const int region = int(int64_t(i) * kHashRegions / total);
+                const uint32_t a = 0x02000000u + uint32_t(b) * 256;
+                const uint8_t* page = c->read_pages[a >> 12];
+                uint32_t& h = out[size_t(region)];
+                if (!h) h = 2166136261u;
+                if (!page) continue;
+                const uint8_t* p = page + (a & 0xFFF);
+                for (int k = 0; k < 256; k++) h = (h ^ p[k]) * 16777619u;
+            }
+        return out;
+    }
+
+    void desync_check(NtrCpu* c) {
+        if (ds_step % kHashEvery || ds_step < ds_first_set + uint32_t(ds_delay) + kHashEvery) return;
+        auto h = state_hashes(c);
+        // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
+        static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
+        if (fake >= 0 && ds_step >= uint32_t(fake))
+            for (int i = 0; i < 8; i++) h[size_t(i * 8)] ^= 0x5A5A5A5Au;
+        my_hashes[ds_step] = h;
+        while (my_hashes.size() > 20) my_hashes.erase(my_hashes.begin());
+        Writer w;
+        w.u8(kHash);
+        w.u32(parent ? session : target_session);
+        w.u32(ds_step);
+        w.u8(kHashRegions);
+        for (uint32_t v : h) w.u32(v);
+        net.send(w.b);
+        for (auto& [seat, m] : their_hashes) compare_hashes(seat);
+    }
+
+    void on_hash(int seat, Reader& r) {
+        const uint32_t sess = r.u32(), step = r.u32();
+        const int n = r.u8();
+        if (n != kHashRegions || dead || sess != (parent ? session : target_session)) return;
+        std::array<uint32_t, kHashRegions> h{};
+        for (uint32_t& v : h) v = r.u32();
+        if (r.bad) return;
+        auto& m = their_hashes[seat];
+        m[step] = h;
+        while (m.size() > 20) m.erase(m.begin());
+        compare_hashes(seat);
+    }
+
+    // A real desync spreads (positions, enemies, random numbers): several regions differ, check after check. One or
+    // two regions differing now and then is console-local memory the test runs did not catch: logged only.
+    void compare_hashes(int seat) {
+        auto& theirs = their_hashes[seat];
+        for (auto it = theirs.begin(); it != theirs.end();) {
+            auto mine = my_hashes.find(it->first);
+            if (mine == my_hashes.end()) {
+                ++it;
+                continue;
+            }
+            int diff = 0;
+            std::string which;
+            for (int i = 0; i < kHashRegions; i++)
+                if (mine->second[size_t(i)] != it->second[size_t(i)]) {
+                    diff++;
+                    which += " " + std::to_string(i);
+                }
+            int& strikes = desync_strikes[seat];
+            if (diff) log("desync check: step %u, %d regions differ from %s:%s\n", it->first, diff, seat_name(seat).c_str(), which.c_str());
+            strikes = diff >= 4 ? strikes + 1 : 0;
+            if (strikes >= 3 && !desync_warned) {
+                desync_warned = true;
+                event = "The game has gone out of sync with " + seat_name(seat) +
+                        " (what each of you sees may differ). Please send log.txt to the developer.";
+                std::fprintf(stderr, "net: DESYNC with %s at step %u (%d of %d regions differ:%s)\n", seat_name(seat).c_str(),
+                             it->first, diff, kHashRegions, which.c_str());
+            }
+            it = theirs.erase(it);
+        }
+    }
+
     uint32_t ds_step_call(NtrCpu* c, uint32_t send, uint32_t set) {
         if (!ds_running) return 3;  // ILLEGAL_STATE
+        if (ds_step_known && ds_step % 60 == 0 && !dead) dump_blocks(c, ds_step);
+        if (ds_step_known && !dead && (parent || connected)) desync_check(c);
         if (dead) return kErrNoDataset;  // the game notices within a second and ends its session
         if (!parent && !connected) return kErrNoDataset;
         if (!ds_step_known) {
@@ -907,19 +1258,17 @@ public:
 
     void frame_tick(NtrCpu* c) {
         frame++;
+        cpu = c;
         if (!wm_online) {
-            int seat;
-            std::vector<uint8_t> msg;
-            while (net.poll(seat, msg)) {
-            }
+            pump(nullptr);  // chat only
             return;
         }
         watch_group();
         if (frame % 120 == 0 && net.seat() == net.host_seat())
             net.set_room_status(ds_running && players() > 1 && !dead ? kRoomPlaying : kRoomLobby);
         if (frame % 120 == 0)
-            log("frame %d: state %u queue %zu busy %u ds %u step %u\n", frame, state, queue.size(),
-                rd16(c, kBusyFlag) & 1u, ds_running, ds_step);
+            log("frame %d: state %u queue %zu busy %u ds %u step %u link frame %u\n", frame, state, queue.size(),
+                rd16(c, kBusyFlag) & 1u, ds_running, ds_step, rd32(c, 0x0212C518));
         pump(c);
         if (parent && (state == kStParent || state == kStMpParent)) {
             if (--beacon_timer <= 0) {
@@ -958,7 +1307,7 @@ Service& svc() {
 NetClient& client() { return svc().net; }
 const std::string& player_name() { return svc().name; }
 void set_player_name(const std::string& name) { svc().name = name.empty() ? "Player" : name.substr(0, kNameLen); }
-bool online() { return svc().net.joined(); }
+bool online() { return svc().net.joined() || svc().net.reconnecting(); }
 bool offline_wireless_active() { return svc().wm_offline; }
 bool group_active() {
     Service& s = svc();
@@ -977,6 +1326,22 @@ std::string last_event() {
     std::swap(e, svc().event);
     return e;
 }
+bool holding() {
+    static const bool off = std::getenv("FSR_NET_NOHOLD") != nullptr;  // testing: the old in-step wait only
+    return !off && svc().evaluate_hold();
+}
+HoldInfo hold_info() {
+    Service& s = svc();
+    return {s.hold_kind, s.hold_who, std::max(0, s.hold_left)};
+}
+void idle() { svc().idle(); }
+void return_to_lobby() { svc().return_to_lobby(); }
+const std::deque<ChatLine>& chat_lines() { return svc().chat; }
+void send_chat(const std::string& text) { svc().send_chat(text); }
+void add_chat_notice(const std::string& text) { svc().add_chat({}, text, true); }
+int chat_unread() { return svc().chat_unread; }
+void chat_mark_read() { svc().chat_unread = 0; }
+
 int input_delay() {
     Service& s = svc();
     return s.wm_online && s.ds_running ? s.ds_delay : 2;

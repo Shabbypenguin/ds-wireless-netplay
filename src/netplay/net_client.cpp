@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -61,27 +62,41 @@ bool NetClient::open(const std::string& host, uint16_t port) {
     addrinfo* res = nullptr;
     const std::string ps = std::to_string(port);
     if (getaddrinfo(host.c_str(), ps.c_str(), &hints, &res) != 0 || !res) return error_ = "cannot find " + host, false;
-    const intptr_t s = intptr_t(::socket(res->ai_family, SOCK_DGRAM, IPPROTO_UDP));
-    if (s < 0) {
-        freeaddrinfo(res);
-        return error_ = "cannot open a network socket", false;
-    }
-#ifdef _WIN32
-    u_long nb = 1;
-    ioctlsocket(SOCKET(s), FIONBIO, &nb);
-#else
-    fcntl(int(s), F_SETFL, fcntl(int(s), F_GETFL, 0) | O_NONBLOCK);
-#endif
+    family_ = res->ai_family;
     addr_len_ = int(std::min<size_t>(res->ai_addrlen, addr_.size()));
     std::memcpy(addr_.data(), res->ai_addr, size_t(addr_len_));
     freeaddrinfo(res);
-    sock_ = s;
+    if (!new_socket()) return error_ = "cannot open a network socket", false;
     relay_ = host + ":" + ps;
     if (const char* l = std::getenv("FSR_NET_LAG_MS")) {
         lag_ms_ = std::atoi(l);
         if (const char* comma = std::strchr(l, ',')) jitter_ms_ = std::atoi(comma + 1);
     }
     last_recv_ms_ = now_ms();
+    open_ms_ = now_ms();
+    if (const char* b = std::getenv("FSR_NET_BLACKOUT")) {
+        blackout_from_ = open_ms_ + uint64_t(std::atof(b) * 1000);
+        if (const char* comma = std::strchr(b, ',')) blackout_to_ = blackout_from_ + uint64_t(std::atof(comma + 1) * 1000);
+    }
+    return true;
+}
+
+bool NetClient::blacked_out() const {
+    const uint64_t t = now_ms();
+    return blackout_to_ && t >= blackout_from_ && t < blackout_to_;
+}
+
+bool NetClient::new_socket() {
+    const intptr_t s = intptr_t(::socket(family_, SOCK_DGRAM, IPPROTO_UDP));
+    if (s < 0) return false;
+#ifdef _WIN32
+    u_long nb = 1;
+    ioctlsocket(SOCKET(s), FIONBIO, &nb);
+#else
+    fcntl(int(s), F_SETFL, fcntl(int(s), F_GETFL, 0) | O_NONBLOCK);
+#endif
+    if (sock_ >= 0) close_socket(sock_);
+    sock_ = s;
     return true;
 }
 
@@ -107,7 +122,7 @@ void NetClient::send_raw(const std::vector<uint8_t>& b) {
 }
 
 void NetClient::send_now(const std::vector<uint8_t>& b) {
-    if (sock_ < 0) return;
+    if (sock_ < 0 || blacked_out()) return;
     ::sendto(socket_t(sock_), reinterpret_cast<const char*>(b.data()), int(b.size()), 0,
              reinterpret_cast<const sockaddr*>(addr_.data()), socklen_t(addr_len_));
     last_send_ms_ = now_ms();
@@ -126,6 +141,9 @@ void NetClient::join(const std::string& room, const std::string& name, const std
     name_ = name.substr(0, kNameLen);
     password_ = password_hash(room_, password);
     create_ = create;
+    std::random_device rd;
+    token_ = (uint64_t(rd()) << 32 | rd()) | 1;
+    was_joined_ = false;
     state_ = RoomState::Joining;
     error_.clear();
     send_join();
@@ -138,14 +156,20 @@ void NetClient::send_join() {
     w.str(room_, kRoomLen);
     w.str(name_, kNameLen);
     w.u32(password_);
-    w.u8(create_ ? 1 : 0);
+    // Rejoining after a drop: create the room again if the relay lost it (restarted), and ask for the same seat.
+    w.u8(create_ || was_joined_ ? 1 : 0);
+    w.u32(uint32_t(token_));
+    w.u32(uint32_t(token_ >> 32));
+    w.u8(was_joined_ && seat_ >= 0 ? uint8_t(seat_) : 0xFF);
     send_raw(w.b);
     last_join_ms_ = now_ms();
 }
 
 void NetClient::leave() {
-    if (state_ == RoomState::Joined) send_raw({kLeave});
+    if (state_ == RoomState::Joined || was_joined_) send_raw({kLeave});
     state_ = RoomState::None;
+    was_joined_ = false;
+    away_ = {};
     seat_ = -1;
     mask_ = 0;
     pings_ = {-1, -1, -1, -1};
@@ -174,10 +198,16 @@ void NetClient::tick() {
             i++;
         }
     // The relay announces the room every second; silence means it restarted or the route changed: join again.
-    if (state_ == RoomState::Joined && t - last_recv_ms_ > 8000) state_ = RoomState::Joining;
+    if (state_ == RoomState::Joined && t - last_recv_ms_ > 2500) {
+        state_ = RoomState::Joining;
+        was_joined_ = true;
+        new_socket();  // a fresh local port: the old route (Wi-Fi change, router mapping) may be gone; the token keeps the seat
+    }
     if (state_ == RoomState::Joining && t - last_join_ms_ > 500) send_join();
     if (state_ == RoomState::Joined && t - last_send_ms_ > 1000) send_raw({kKeepalive});
 }
+
+uint64_t NetClient::silent_ms() const { return sock_ >= 0 ? now_ms() - last_recv_ms_ : 0; }
 
 bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
     if (sock_ < 0) return false;
@@ -186,6 +216,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
     while (true) {
         const auto n = ::recvfrom(socket_t(sock_), reinterpret_cast<char*>(buf), int(sizeof buf), 0, nullptr, nullptr);
         if (n <= 0) return false;
+        if (blacked_out()) continue;
         last_recv_ms_ = now_ms();
         Reader r(buf, size_t(n));
         switch (r.u8()) {
@@ -207,15 +238,19 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                 const uint16_t v = r.u16();
                 p = v == 0xFFFF ? -1 : v;
             }
+            std::array<int, kMaxSeats> away{};
+            for (int& a : away) a = r.u8();
             if (r.bad || state_ == RoomState::None || state_ == RoomState::Refused) continue;
             if (welcome) {
                 seat_ = s;
                 state_ = RoomState::Joined;
+                was_joined_ = true;
             }
             mask_ = m;
             names_ = names;
             host_seat_ = host;
             pings_ = pings;
+            away_ = away;
             continue;
         }
         case kRefused: {
@@ -224,7 +259,10 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                      : why == kWrongPassword ? "Wrong password."
                      : why == kNoSuchRoom    ? "That room no longer exists."
                                              : "The relay runs a different version of Four Swords Recomp.";
-            if (state_ == RoomState::Joining) state_ = RoomState::Refused;
+            if (state_ == RoomState::Joining) {
+                state_ = RoomState::Refused;
+                was_joined_ = false;
+            }
             continue;
         }
         case kRooms: {

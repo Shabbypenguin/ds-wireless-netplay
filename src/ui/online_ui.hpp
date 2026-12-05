@@ -19,7 +19,7 @@ public:
     bool open = false;
 
     void draw();          // the window (when open)
-    void draw_overlay();  // "Waiting for ..." over the game while the network holds it up
+    void draw_overlay();  // "Waiting for ..." over the game while the network holds it up, and the drop countdown
     void tick();          // every frame: events from the online session (someone left, ...)
     void menu_items();    // the Multiplayer menu's online entries
 
@@ -29,6 +29,9 @@ private:
     void draw_browser();
     void draw_room();
     void draw_popups();
+    void draw_chat();
+    void draw_hold();
+    void room_notices();
 
     Settings& settings_;
     std::function<void()> save_;
@@ -43,6 +46,14 @@ private:
     std::string join_room_;
     char name_buf_[17] = "";
     bool name_loaded_ = false;
+    // chat
+    char chat_buf_[201] = "";
+    bool chat_scroll_ = false, chat_refocus_ = false;
+    size_t chat_seen_ = 0;
+    // room members, for "joined / left the room" lines
+    uint8_t last_mask_ = 0;
+    std::string last_names_[4];
+    bool last_in_room_ = false;
 };
 
 }  // namespace kq9e
