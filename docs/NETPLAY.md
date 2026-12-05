@@ -234,3 +234,12 @@ Tests (headless copies on one Linux machine, scripted buttons, emulated wireless
 | 2 | 8 | none | Same, plus 3,333 link frames (2,519 with both moving): **identical buttons on both consoles every frame**, full speed |
 | 2 | 8 | 50 ms ±15 ms per packet | Identical every frame (3,128 frames), full speed |
 | 2 | 2 | 50 ms ±15 ms | No disconnect: the game slows down (each step waits) and keeps going |
+| 3 | 6 | none | Chambers of Insight; identical buttons on all three consoles for 3,702 link frames (949 with all three moving) |
+| 4 | 6 | none | Chambers of Insight; identical buttons on all four consoles for 3,507 link frames (530 with all four moving) |
+
+Found on the way: a group closed with WM_SetEntry must stop taking players (a third player who joined after the
+host pressed Begin was stuck in the joining scene), and children need the parent's beacons (above).
+
+Not done yet: leaving and rejoining mid-session (BYE / timeouts, roster removal), the host leaving, picking the
+delay from the measured ping, the room/lobby UI, a real internet test. Phase 3 (relay hardening, room list) and
+phase 4 (UI) are next.
