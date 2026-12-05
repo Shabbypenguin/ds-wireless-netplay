@@ -1,0 +1,77 @@
+From 665a027b780318d4b093ad1cf5393f64f63ce4d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 15:02:29 +0000
+Subject: [PATCH] Rollback setting moved to Preferences > General (Auto/Off);
+ turns itself off on a PC that can't keep up; lobby shows the mode
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/app.cpp          | 17 +++++++++++++++++
+ kq9e/app_settings.cpp |  4 ++--
+ kq9e/app_settings.hpp |  2 +-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index f468940..1550800 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -791,6 +791,23 @@ public:
+                 ImGui::PushTextWrapPos(0);
+                 ImGui::TextDisabled("While this window or a dialog is open, the game waits (not while playing online).");
+                 ImGui::Spacing();
++                {
++                    int rb = settings.rollback ? 0 : 1;
++                    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
++                    if (ImGui::Combo("Online rollback", &rb, "Auto\0Off\0")) {
++                        settings.rollback = rb == 0;
++                        fsr::net::set_rollback(settings.rollback);
++                        changed = true;
++                    }
++                    ImGui::TextDisabled("Auto: when every player in the group has it, your buttons respond at once and the\n"
++                                        "others' are guessed until they arrive (the game corrects itself when a guess was\n"
++                                        "wrong). Turns itself off if this PC can't keep up. Off: the input delay is used.");
++                    if (!fsr::net::rollback_available())
++                        ImGui::TextDisabled("(Not available here: this build cannot save the game's state.)");
++                    else if (fsr::net::rollback_too_slow())
++                        ImGui::TextDisabled("(Off for now: this PC could not keep up. Restart the game to try again.)");
++                }
++                ImGui::Spacing();
+                 ImGui::TextDisabled("Settings are saved in settings.ini next to the program.");
+                 ImGui::PopTextWrapPos();
+                 ImGui::EndTabItem();
+diff --git a/kq9e/app_settings.cpp b/kq9e/app_settings.cpp
+index 951e284..23aff81 100644
+--- a/kq9e/app_settings.cpp
++++ b/kq9e/app_settings.cpp
+@@ -255,7 +255,7 @@ Settings load_settings(const std::filesystem::path& path) {
+             // relay = name | host | port   (one line per saved relay)
+             if (key == "name") s.player_name = val.substr(0, 16);
+             else if (key == "relay_index") s.relay_index = to_int(val, 0, 0, 63);
+-            else if (key == "rollback") s.rollback = to_int(val, 1, 0, 1) != 0;
++            else if (key == "rollback") s.rollback = !(val == "off" || val == "0");  // auto (or 1) / off
+             else if (key == "relay") {
+                 if (!relays_read) s.relays.clear();
+                 relays_read = true;
+@@ -279,7 +279,7 @@ bool save_settings(const std::filesystem::path& path, const Settings& s) {
+         out << "# Four Swords Recomp preferences (also editable in the program: Preferences menu)\n\n";
+         out << "[general]\npause_in_menus = " << s.pause_in_menus << "\n\n";
+         out << "# Online play. relay = name | host | port (one line per saved relay)\n[online]\nname = " << s.player_name
+-            << "\nrelay_index = " << s.relay_index << "\nrollback = " << (s.rollback ? 1 : 0) << "\n";
++            << "\nrelay_index = " << s.relay_index << "\nrollback = " << (s.rollback ? "auto" : "off") << "\n";
+         for (const auto& r : s.relays) out << "relay = " << r.name << " | " << r.host << " | " << r.port << "\n";
+         out << "\n";
+         out << "[video]\nlayout = " << layout_key(s.layout) << "\nswap_screens = " << s.swap_screens
+diff --git a/kq9e/app_settings.hpp b/kq9e/app_settings.hpp
+index ba7379e..033df2e 100644
+--- a/kq9e/app_settings.hpp
++++ b/kq9e/app_settings.hpp
+@@ -67,7 +67,7 @@ struct Settings {
+     };
+     std::vector<Relay> relays;   // saved relays; the first run gets a placeholder entry
+     int relay_index = 0;         // the one last used
+-    bool rollback = true;        // online: hide lag by guessing others' buttons (used when every player has it)
++    bool rollback = true;        // online: auto (hide lag by guessing others' buttons when every player has it) / off
+ 
+     Settings();                  // defaults
+     void reset_keys();
