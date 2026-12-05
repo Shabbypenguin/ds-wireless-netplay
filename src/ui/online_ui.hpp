@@ -19,6 +19,7 @@ public:
     bool open = false;
 
     void draw();          // the window (when open)
+    float hold_progress = 0;  // the app: how far "hold Start" has got (Return to lobby at 1)
     void draw_overlay();  // "Waiting for ..." over the game while the network holds it up, and the drop countdown
     void tick();          // every frame: events from the online session (someone left, ...)
     void menu_items();    // the Multiplayer menu's online entries
@@ -56,6 +57,8 @@ private:
     uint8_t last_mask_ = 0;
     std::string last_names_[4];
     bool last_in_room_ = false;
+    int last_away_[4] = {};
+    std::string last_error_;
 };
 
 }  // namespace kq9e

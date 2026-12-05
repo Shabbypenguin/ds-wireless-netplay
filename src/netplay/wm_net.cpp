@@ -879,7 +879,10 @@ public:
                 if (self_lost || (aids & (1u << ch.aid))) drop.push_back(ch);
             for (const Child& ch : drop) child_lost(ch, ch.seat);
         } else if (self_lost || (aids & 1u)) {
+            const std::string host = seat_name(seat_of_aid(0));
             parent_lost();
+            event = self_lost ? "Could not get back to the relay in time: the group ended."
+                              : "Stopped waiting for " + host + ": the group ended.";
         }
         clear_hold();
     }

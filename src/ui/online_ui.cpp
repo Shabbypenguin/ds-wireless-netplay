@@ -58,7 +58,10 @@ void OnlineWindow::tick() {
         copy_to(name_buf_, sizeof name_buf_, settings_.player_name);
     }
     const std::string e = net::last_event();
-    if (!e.empty()) notify_(e);
+    if (!e.empty()) {
+        notify_(e);
+        net::add_chat_notice(e);
+    }
     room_notices();
     // New chat lines: shown in the window when it is open, else as a message at the bottom.
     const auto& lines = net::chat_lines();
@@ -75,6 +78,13 @@ void OnlineWindow::tick() {
 void OnlineWindow::room_notices() {
     NetClient& c = net::client();
     const bool in_room = c.joined();
+    // Removed by the room host (or refused on rejoin): say so in the chat too.
+    if (c.room_state() == NetClient::RoomState::Refused && last_in_room_ && c.error() != last_error_) {
+        last_error_ = c.error();
+        net::add_chat_notice(c.error());
+        notify_(c.error());
+    }
+    if (c.room_state() != NetClient::RoomState::Refused) last_error_.clear();
     if (!in_room) {
         if (last_in_room_ && !c.reconnecting()) last_mask_ = 0;
         last_in_room_ = c.reconnecting() && last_in_room_;
@@ -88,6 +98,15 @@ void OnlineWindow::room_notices() {
         for (int s = 0; s < 4; s++) last_names_[s] = c.seat_name(s);
         net::chat_mark_read();
         return;
+    }
+    for (int s = 0; s < 4; s++) {
+        const int away = (m & (1u << s)) ? c.seat_away(s) : 0;
+        if (s != c.seat()) {
+            const std::string who = c.seat_name(s).empty() ? "A player" : c.seat_name(s);
+            if (away > 0 && last_away_[s] == 0) net::add_chat_notice(who + "'s connection dropped. Waiting for them...");
+            if (away == 0 && last_away_[s] > 0 && (m & (1u << s))) net::add_chat_notice(who + " is back.");
+        }
+        last_away_[s] = away;
     }
     for (int s = 0; s < 4; s++) {
         const bool was = last_mask_ & (1u << s), is = m & (1u << s);
@@ -311,6 +330,7 @@ void OnlineWindow::draw_room() {
                     kick_name_ = c.seat_name(s);
                     ImGui::OpenPopup("Remove player?");
                 }
+                ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
                 if (ImGui::BeginPopupModal("Remove player?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
                     ImGui::Text("Remove %s from the room?", kick_name_.c_str());
                     ImGui::TextDisabled("They cannot come back to this room for 30 minutes.");
@@ -413,6 +433,11 @@ void OnlineWindow::draw_hold() {
     ImGui::SameLine();
     ImGui::TextDisabled("then the group ends");
     if (ImGui::Button("Return to lobby")) net::return_to_lobby();
+    ImGui::SameLine();
+    if (hold_progress > 0)
+        ImGui::ProgressBar(hold_progress, ImVec2(em * 6, 0), "");
+    else
+        ImGui::TextDisabled("or hold Start");
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(h.kind == net::HoldKind::Away ? "Stop waiting: the game's session ends for everyone (you stay in the room)."
                                                        : "Stop waiting: the game's session ends on this console.");
