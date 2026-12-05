@@ -1,0 +1,56 @@
+From c2d11ed240844dccf6472b62b4f6496090bd11c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 04:38:34 +0000
+Subject: [PATCH] Input delay: fix held/pressed swap and readiness branch
+
+The replacement for 0x02029650 wrote "newly pressed" into the held array
+and vice versa (0x0212C564 is held, 0x0212C56C is pressed), so online a
+held button showed as one press and then repeated presses: Link turned
+and swung but never walked. The replacement for 0x02028944 also had its
+two outcomes the wrong way round versus the original. Verified: Link
+walks with a held direction at delay 6, inputs identical on both
+consoles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/kq9e_hooks.cpp | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/kq9e/kq9e_hooks.cpp b/kq9e/kq9e_hooks.cpp
+index a706c23..cc544d4 100644
+--- a/kq9e/kq9e_hooks.cpp
++++ b/kq9e/kq9e_hooks.cpp
+@@ -32,8 +32,8 @@ namespace {
+ constexpr uint32_t kLinkFrame = 0x0212C518;   // u32: link frame number
+ constexpr uint32_t kLinkState = 0x0212C988;   // +3: player bitmap, +8: link mode
+ constexpr uint32_t kInputRing = 0x02134C90;   // u16[4][16]
+-constexpr uint32_t kPadNow = 0x0212C56C;      // u16[4]: buttons used this frame
+-constexpr uint32_t kPadTrig = 0x0212C564;     // u16[4]: newly pressed this frame
++constexpr uint32_t kPadNow = 0x0212C564;      // u16[4]: buttons held this frame (0x02029650 stores r7 here)
++constexpr uint32_t kPadTrig = 0x0212C56C;     // u16[4]: newly pressed this frame (r8)
+ int input_delay() {
+     if (const int nd = fsr::net::input_delay(); nd != 2) return nd;
+     static const int d = [] {
+@@ -63,13 +63,18 @@ extern "C" int kq9e_link_inputs_ready(NtrCpu* c) {
+     bool ready = true;
+     for (int p = 0; p < 4; p++)
+         if ((players & (1u << p)) && ntr_rd16(c, kInputRing + p * 0x20 + idx * 2) == 0xC000) ready = false;
++    // As the original (0x020289E0..): mode 2 when everyone's buttons for the frame are in (or, in the other branch,
++    // when 0x02092190 says 0); otherwise the 0x34-byte copy.
+     guest_call(c, 0x0208DE34);
+-    if (c->r[0] != 0) {
++    bool go;
++    if (c->r[0] == 0) {
++        go = ready;
++    } else {
+         c->r[0] = obj;
+         guest_call(c, 0x02092190);
+-        ready = c->r[0] != 0;
++        go = c->r[0] == 0;
+     }
+-    if (!ready) {
++    if (go) {
+         ntr_wr32(c, kLinkState + 8, 2);
+     } else {
+         c->r[0] = 0x0212C9CC;
