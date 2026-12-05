@@ -92,6 +92,8 @@ enum AppType : uint8_t {
     kHash = 6,         // u32 session, u32 step, u8 n, n x u32: hashes of the shared game state at that step (desync check)
     kChat = 7,         // u8 length, text (UTF-8)
     kPaths = 8,        // u16 direct round trip ms to each seat (0xFFFF: through the relay), every 2 s
+    kResend = 9,       // u32 session, u8 aid, u8 n, n x u32 step: that player sends those steps' payloads again (kSteps)
+                       // (they did not come: lost, e.g. while reconnecting; with rollback the sender may be past them)
 };
 
 // Little helpers for building and reading packets.

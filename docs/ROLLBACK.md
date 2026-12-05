@@ -95,8 +95,15 @@ everyone agreed on and run forward again with the real inputs, within one displa
 | 2 players, 50 ±15 ms, 5 s and 8 s blackout | 636–717 | 8–9 | 26–27 | 0 |
 
 - Guessing only happens in play (link state 0x50). Menus carry state-dependent data and run on real data only.
-- Save about 4.6 ms, load about 18 ms per rollback (sandbox CPU). Dirty-page tracking for main RAM is the next
-  speed-up.
+- Save about 3.7 ms, load about 4.2 ms per rollback (sandbox CPU; was 18 ms). The load used to rebuild the ARM9's
+  1M-entry timing table up to four times and the runtime's page tables once; now they are only rebuilt when what they
+  come from changed (replays still identical). What is left is mostly copying the 16 MB of main RAM each way;
+  dirty-page tracking would be the next step.
+- Desync checks during rollback play: a hash is held until the state it came from is final (no open guess for it, and
+  30 steps for revisions), then sent; checks run only in play (the hashed memory was picked from play).
+- Lost payloads (e.g. while a player reconnects) are asked for again (`kResend`) once the sender's own resends are
+  past: with rollback the sender may have run ahead, and the payload would otherwise never come (the guess for it
+  would stay unchecked).
 - Windows uses a custom fiber switch for state saves (default since it passed `fiber-test` on real hardware;
   `NTR_FIBERS=os` goes back to the OS fibers, without rollback).
 - Testing note: leftover headless processes from an earlier run join the next run's room and cause false

@@ -454,6 +454,7 @@ public:
         wait_since = 0;
         my_hashes.clear();
         their_hashes.clear();
+        pending_hashes.clear();
         preds.clear();
         rb_target = UINT32_MAX;
         rb_disabled = false;
@@ -852,6 +853,13 @@ public:
             std::array<uint8_t, kPayloadSize> pl{};
             r.bytes(pl.data(), kPayloadSize);
             if (r.bad) return;
+            if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg) {
+                auto pit = preds.find(st);
+                if (pit != preds.end() && (pit->second.mask & (1u << aid)))
+                    log("payload aid %u set %u for an open guess: %s%s\n", aid, st,
+                        ds_running && int32_t(st - ds_step) < -64 ? "too old, " : "",
+                        (steps.count(st) && (steps[st].present & (1u << aid))) ? "already present" : "new");
+            }
             if (ds_running && int32_t(st - ds_step) < -64) continue;  // long used
             StepData& sd = steps[st];
             if ((sd.present & (1u << aid)) && sd.p[aid] != pl && aid != my_aid_now()) {
@@ -1013,6 +1021,7 @@ public:
             case kBye: on_bye(seat, r); break;
             case kDrop: on_drop(r); break;
             case kHash: on_hash(seat, r); break;
+            case kResend: on_resend(r); break;
             default: break;
             }
         }
@@ -1359,6 +1368,60 @@ public:
         return connected ? 2 : 0;
     }
 
+    // Payloads that should have come by now: ask their player for them again. Each payload is sent with the next few
+    // steps' packets; if all of those were lost (a reconnect) and that player has moved on (rollback lets it run ahead
+    // on guesses), it would never come otherwise.
+    uint64_t resend_asked_ms = 0;
+    void ask_resend(uint32_t waiting_set = UINT32_MAX, uint16_t waiting_mask = 0) {
+        const uint64_t t = now_ms();
+        if (t - resend_asked_ms < 100) return;
+        std::map<int, std::vector<uint32_t>> want;  // by aid
+        for (auto& [js, p] : preds)
+            if (js + uint32_t(std::min(ds_delay + 6, 16)) + 2 <= ds_step)  // past the sender's own resends (send_steps)
+                for (int a = 0; a < kMaxAids; a++)
+                    if (p.mask & (1u << a)) want[a].push_back(js);
+        for (int a = 0; a < kMaxAids; a++)
+            if (waiting_mask & (1u << a)) want[a].push_back(waiting_set);
+        if (want.empty()) return;
+        resend_asked_ms = t;
+        for (auto& [aid, list] : want) {
+            if (list.size() > 32) list.resize(32);
+            Writer w;
+            w.u8(kResend);
+            w.u32(parent ? session : target_session);
+            w.u8(uint8_t(aid));
+            w.u8(uint8_t(list.size()));
+            for (uint32_t st : list) w.u32(st);
+            net.send(w.b);
+            log("asked %s for %zu payloads again (from set %u)\n", missing_names(uint16_t(1u << aid)).c_str(),
+                list.size(), list.front());
+        }
+    }
+
+    void on_resend(Reader& r) {
+        const uint32_t sess = r.u32();
+        const int aid = r.u8(), n = r.u8();
+        if (r.bad || dead || sess != (parent ? session : target_session) || aid != my_aid_now()) return;
+        Writer w;
+        w.u8(kSteps);
+        w.u32(sess);
+        w.u8(uint8_t(aid));
+        std::vector<uint32_t> list;
+        for (int i = 0; i < n; i++) {
+            const uint32_t st = r.u32();
+            if (r.bad) return;
+            auto it = steps.find(st);
+            if (it != steps.end() && (it->second.present & (1u << aid)) && list.size() < 32) list.push_back(st);
+        }
+        if (list.empty()) return;
+        w.u8(uint8_t(list.size()));
+        for (uint32_t st : list) {
+            w.u32(st);
+            w.bytes(steps[st].p[size_t(aid)].data(), kPayloadSize);
+        }
+        net.send(w.b);
+    }
+
     void send_steps() {
         const uint16_t aid = my_aid_now();
         Writer w;
@@ -1426,10 +1489,44 @@ public:
         return out;
     }
 
+    // A hash is sent once the state it was taken from is final: every set it ran on is real (no guess still open
+    // for it), and kHashSettle steps have gone by (a player may still revise a payload it sent, after its own
+    // rollback). A rollback runs the step again and replaces the pending hash.
+    static constexpr uint32_t kHashSettle = 30;
+    std::map<uint32_t, std::array<uint32_t, kHashRegions>> pending_hashes;
+    void send_settled_hashes() {
+        while (!pending_hashes.empty()) {
+            auto it = pending_hashes.begin();
+            const uint32_t x = it->first;
+            if (int32_t(ds_step - x) > 300) {  // never settled (guessing all along): give up on this one
+                if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
+                    log("hash for step %u never settled: oldest guess set %d (mask %x), %zu open, rb_target %d\n", x,
+                        preds.empty() ? -1 : int(preds.begin()->first), preds.empty() ? 0 : preds.begin()->second.mask,
+                        preds.size(), int(rb_target));
+                pending_hashes.erase(it);
+                continue;
+            }
+            if (int32_t(ds_step - x) < int32_t(kHashSettle) || rb_target != UINT32_MAX) return;
+            if (!preds.empty() && preds.begin()->first + uint32_t(ds_delay) <= x) return;
+            send_hash(x, it->second);
+            pending_hashes.erase(it);
+        }
+    }
+
     void desync_check(NtrCpu* c) {
+        if (!preds.empty()) ask_resend();
+        send_settled_hashes();
         if (ds_step % kHashEvery || ds_step < ds_first_set + uint32_t(ds_delay) + kHashEvery) return;
-        // Rollback: only where every set so far was real (else this state may yet be replaced).
-        if (rb_target != UINT32_MAX || (!preds.empty() && preds.begin()->first + 3 <= ds_step)) return;
+        // Only in play: the regions were picked from play (in menus some of them differ between consoles). Decided
+        // from the set this step ran on, which every console has the same.
+        {
+            auto it = steps.find(ds_step - uint32_t(ds_delay));
+            if (it == steps.end() || !it->second.present) return;
+            for (int a = 0; a < kMaxAids; a++)
+                if ((it->second.present & (1u << a)) &&
+                    (!in_play(it->second.p[size_t(a)]) || link_frame(it->second.p[size_t(a)]) == 0))
+                    return;
+        }
         auto h = state_hashes(c);
         if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
@@ -1438,12 +1535,16 @@ public:
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
         if (fake >= 0 && ds_step >= uint32_t(fake))
             for (int i = 0; i < 8; i++) h[size_t(i * 8)] ^= 0x5A5A5A5Au;
-        my_hashes[ds_step] = h;
+        pending_hashes[ds_step] = h;
+    }
+
+    void send_hash(uint32_t step, const std::array<uint32_t, kHashRegions>& h) {
+        my_hashes[step] = h;
         while (my_hashes.size() > 20) my_hashes.erase(my_hashes.begin());
         Writer w;
         w.u8(kHash);
         w.u32(parent ? session : target_session);
-        w.u32(ds_step);
+        w.u32(step);
         w.u8(kHashRegions);
         for (uint32_t v : h) w.u32(v);
         net.send(w.b);
@@ -1571,6 +1672,8 @@ public:
                     if (missing & (1u << a)) sd.p[size_t(a)] = g.p[size_t(a)];
                 preds[js] = g;
                 rb_guessed++;
+                if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && js % 100 >= 60 && js % 100 < 70)
+                    log("guess set %u missing %x (have %x need %x) at step %u\n", js, missing, have, need, ds_step);
                 write_set(c, set, need, sd);
                 ds_step++;
                 send_steps();
@@ -1586,6 +1689,7 @@ public:
             const uint16_t have = it != steps.end() ? it->second.present : 0;
             if ((have & need) == need) break;
             if (!wait_since) wait_since = now_ms();
+            if (now_ms() - wait_since > 100) ask_resend(js, uint16_t(need & ~have));
             if (now_ms() >= until || dead) {
                 waiting_for = missing_names(uint16_t(need & ~have));
                 send_steps();
