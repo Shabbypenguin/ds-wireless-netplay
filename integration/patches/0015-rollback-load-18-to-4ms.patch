@@ -1,0 +1,239 @@
+From 1a774f16153fba3abb247c1278bed12ee0bb7e6d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 16:17:43 +0000
+Subject: [PATCH] Rollback: loads 18 -> 4 ms (no needless timing/page table
+ rebuilds); desync checks held until final and only in play; ask again for
+ lost payloads
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ runtime/src/runtime.cpp          |  22 +++++--
+ runtime/src/runtime_internal.hpp |   3 +
+ third_party/README.md            |   4 +-
+ third_party/melonds-local.patch  | 104 ++++++++++++++++++++++++++++++-
+ 4 files changed, 125 insertions(+), 8 deletions(-)
+
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index 6abe67e..8530864 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -257,8 +257,14 @@ void RuntimeImpl::build_function_index(const GameCode& code) {
+ }
+ 
+ void RuntimeImpl::map_pages() {
+-    std::fill(read_pages_.begin(), read_pages_.end(), nullptr);
+     melonDS::NDS& n = *nds;
++    // The tables (1M entries each) only depend on these; rollback loads call this every few frames.
++    const std::array<uintptr_t, 5> key = {uintptr_t(n.MainRAM), n.MainRAMMask, n.ARM9.DTCMBase, n.ARM9.DTCMMask,
++                                          n.ARM9.ITCMSize};
++    if (pages_mapped_ && key == pages_key_) return;
++    pages_mapped_ = true;
++    pages_key_ = key;
++    std::fill(read_pages_.begin(), read_pages_.end(), nullptr);
+     // Main RAM, mirrored across 0x02000000-0x02FFFFFF.
+     for (u32 a = 0x02000000; a < 0x03000000; a += 0x1000) read_pages_[a >> 12] = n.MainRAM + (a & n.MainRAMMask);
+     // DTCM and ITCM take priority over the bus (as in ARMv5::DataRead32).
+@@ -1078,15 +1084,21 @@ void RuntimeImpl::do_load(const State& s) {
+     static const bool trace = std::getenv("NTR_STATE_TRACE") != nullptr;
+     const auto t0 = std::chrono::steady_clock::now();
+     {
++        // The ARM9's timing table (1M entries) would be rebuilt up to four times by a load; it only changes if the
++        // memory timing registers, the protection unit or the clock speed do. Rebuilds are put off and done once.
++        const u32 shift_before = nds->ARM9ClockShift;
++        nds->ARM9.DeferTimings = true;
++        nds->ARM9.TimingsDirty = false;
+         melonDS::Savestate st(const_cast<uint8_t*>(s.nds.data()), s.nds_len, false);
+         nds->melonDS::NDS::DoSavestate(&st);  // (DSi.h declares its own without a body; NDS calls DoSavestateExtra)
++        nds->ARM9.DeferTimings = false;
+         if (st.Error) fatal("rollback: a saved state did not load");
+-        if (nds->ARM9ClockShift != s.arm9_shift) {  // (see State::arm9_shift)
+-            nds->ARM9ClockShift = s.arm9_shift;
+-            nds->ARM9.UpdateRegionTimings(0x00000, 0x100000);
+-        }
++        nds->ARM9ClockShift = s.arm9_shift;  // (see State::arm9_shift)
+         nds->ARM9Timestamp = s.arm9_ts;
+         nds->ARM9Target = s.arm9_target;
++        if (nds->ARM9ClockShift != shift_before) nds->ARM9.UpdateRegionTimings(0x00000, 0x100000);
++        else if (nds->ARM9.TimingsDirty) nds->ARM9.UpdateRegionTimings(nds->ARM9.TimingsDirtyStart, nds->ARM9.TimingsDirtyEnd);
++        nds->ARM9.TimingsDirty = false;
+     }
+     if (trace) log("state load: melonDS %.2f ms\n", ms_since(t0));
+     // Fibers made after the state are not in it: free them (every fiber is suspended; this runs on the helper's own
+diff --git a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+index 230022b..8c00063 100644
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1,6 +1,7 @@
+ // Internal runtime state shared by the service implementations (runtime.cpp, swi.cpp, nitro.cpp).
+ #pragma once
+ 
++#include <array>
+ #include <chrono>
+ #include <cstdint>
+ #include <memory>
+@@ -186,6 +187,8 @@ private:
+     static void fiber_main(void* arg);
+ 
+     std::vector<uint8_t*> read_pages_, write_pages_;
++    bool pages_mapped_ = false;
++    std::array<uintptr_t, 5> pages_key_{};
+     std::unordered_map<u32, std::vector<const NtrFuncEntry*>> functions_;
+     std::vector<const NtrOverlayInfo*> overlays_by_id_;
+     std::vector<const NtrOverlayInfo*> interpreted_;
+diff --git a/third_party/README.md b/third_party/README.md
+index d944597..9f6702a 100644
+--- a/third_party/README.md
++++ b/third_party/README.md
+@@ -39,4 +39,6 @@ Developer-only tools (not shipped): [ds-decomp (dsd)](https://github.com/AetiasH
+ `melonds-local.patch` is every change made in the `melonDS` submodule's working tree (apply it with
+ `git -C third_party/melonDS apply ../melonds-local.patch` after a fresh checkout). Besides the configure-time text
+ patches above, it holds: savestates that load back exactly for rollback (the DSi Wi-Fi chip's transfer in progress;
+-the cartridge checksum computed once).
++the cartridge checksum computed once), and faster loads for rollback: while `ARMv5::DeferTimings` is set, the ARM9
++timing table is not rebuilt (the loader rebuilds the changed range once), and the timing tables and protection-unit
++maps are only rebuilt when the registers they come from changed.
+diff --git a/third_party/melonds-local.patch b/third_party/melonds-local.patch
+index d689640..f078e22 100644
+--- a/third_party/melonds-local.patch
++++ b/third_party/melonds-local.patch
+@@ -43,7 +43,7 @@ index 3937a99..b40c354 100644
+              if (Halted)
+              {
+ diff --git a/src/ARM.h b/src/ARM.h
+-index 88f970b..9e27472 100644
++index 88f970b..334b15a 100644
+ --- a/src/ARM.h
+ +++ b/src/ARM.h
+ @@ -183,6 +183,11 @@ public:
+@@ -58,6 +58,17 @@ index 88f970b..9e27472 100644
+      MemRegion CodeMem;
+  
+  #ifdef JIT_ENABLED
++@@ -240,6 +245,10 @@ public:
++     void DoSavestate(Savestate* file) override;
++ 
++     void UpdateRegionTimings(u32 addrstart, u32 addrend);
+++    // ntr-recomp: while loading a savestate, timing rebuilds are put off (TimingsDirty) and done once by the loader
+++    bool DeferTimings = false;
+++    bool TimingsDirty = false;
+++    u32 TimingsDirtyStart = 0, TimingsDirtyEnd = 0;  // the range put off
++ 
++     void FillPipeline() override;
++ 
+ diff --git a/src/ARMInterpreter.cpp b/src/ARMInterpreter.cpp
+ index a5726e5..1481ca1 100644
+ --- a/src/ARMInterpreter.cpp
+@@ -78,8 +89,58 @@ index a5726e5..1481ca1 100644
+      u32 oldcpsr = cpu->CPSR;
+      cpu->CPSR &= ~0xBF;
+      cpu->CPSR |= 0x93;
++diff --git a/src/CP15.cpp b/src/CP15.cpp
++index 9fa0281..8af08f0 100644
++--- a/src/CP15.cpp
+++++ b/src/CP15.cpp
++@@ -18,6 +18,7 @@
++ 
++ #include <stdio.h>
++ #include <string.h>
+++#include <algorithm>
++ #include "NDS.h"
++ #include "DSi.h"
++ #include "ARM.h"
++@@ -77,6 +78,11 @@ void ARMv5::CP15DoSavestate(Savestate* file)
++ {
++     file->Section("CP15");
++ 
+++    // ntr-recomp: the derived maps and timings only change if these do (rollback loads states every few frames)
+++    const u32 old[] = {CP15Control, DTCMSetting, ITCMSetting, PU_CodeCacheable, PU_DataCacheable, PU_DataCacheWrite,
+++                       PU_CodeRW, PU_DataRW, PU_Region[0], PU_Region[1], PU_Region[2], PU_Region[3], PU_Region[4],
+++                       PU_Region[5], PU_Region[6], PU_Region[7]};
+++
++     file->Var32(&CP15Control);
++ 
++     file->Var32(&DTCMSetting);
++@@ -94,7 +100,10 @@ void ARMv5::CP15DoSavestate(Savestate* file)
++ 
++     file->VarArray(PU_Region, 8*sizeof(u32));
++ 
++-    if (!file->Saving)
+++    const u32 now[] = {CP15Control, DTCMSetting, ITCMSetting, PU_CodeCacheable, PU_DataCacheable, PU_DataCacheWrite,
+++                       PU_CodeRW, PU_DataRW, PU_Region[0], PU_Region[1], PU_Region[2], PU_Region[3], PU_Region[4],
+++                       PU_Region[5], PU_Region[6], PU_Region[7]};
+++    if (!file->Saving && (!DeferTimings || memcmp(old, now, sizeof old) != 0))
++     {
++         UpdateDTCMSetting();
++         UpdateITCMSetting();
++@@ -297,6 +306,13 @@ void ARMv5::UpdatePURegions(bool update_all)
++ 
++ void ARMv5::UpdateRegionTimings(u32 addrstart, u32 addrend)
++ {
+++    if (DeferTimings)
+++    {
+++        TimingsDirtyStart = TimingsDirty ? std::min(TimingsDirtyStart, addrstart) : addrstart;
+++        TimingsDirtyEnd = TimingsDirty ? std::max(TimingsDirtyEnd, addrend) : addrend;
+++        TimingsDirty = true;
+++        return;
+++    }
++     for (u32 i = addrstart; i < addrend; i++)
++     {
++         u8 pu = PU_Map[i];
+ diff --git a/src/DSi.cpp b/src/DSi.cpp
+-index 4a3f15a..0043e04 100644
++index 4a3f15a..03667de 100644
+ --- a/src/DSi.cpp
+ +++ b/src/DSi.cpp
+ @@ -149,7 +149,7 @@ void DSi::Reset()
+@@ -91,6 +152,14 @@ index 4a3f15a..0043e04 100644
+      Log(LogLevel::Debug, "DSi: full BIOS boot = %d\n", FullBIOSBoot);
+  
+      //ARM9.CP15Write(0x910, 0x0D00000A);
++@@ -1410,6 +1410,7 @@ void DSi::SetScfgClock9(u16 val)
++ 
++     ARM9Timestamp <<= ARM9ClockShift;
++     ARM9Target    <<= ARM9ClockShift;
+++    if (ARM9.DeferTimings) return;  // ntr-recomp: loading a state; the loader compares the clock shift itself
++     ARM9.UpdateRegionTimings(0x00000, 0x100000);
++ }
++ 
+ diff --git a/src/DSi.h b/src/DSi.h
+ index 58ff85c..23940be 100644
+ --- a/src/DSi.h
+@@ -133,6 +202,37 @@ index 27feac1..d6e0011 100644
+  }
+  
+  
++diff --git a/src/NDS.cpp b/src/NDS.cpp
++index c6dc85f..9e567b1 100644
++--- a/src/NDS.cpp
+++++ b/src/NDS.cpp
++@@ -631,6 +631,8 @@ u32 NDS::GetSavestateConfig()
++ bool NDS::DoSavestate(Savestate* file)
++ {
++     file->Section("NDSG");
+++    // ntr-recomp: the timing tables only change if these do (see ARMv5::DeferTimings)
+++    const u16 old_exmem0 = ExMemCnt[0], old_exmem1 = ExMemCnt[1], old_wifiwait = WifiWaitCnt, old_pc7 = PowerControl7;
++ 
++     u32 config = GetSavestateConfig();
++     if (file->Saving)
++@@ -732,10 +734,14 @@ bool NDS::DoSavestate(Savestate* file)
++         // but we do need to update the mappings
++         MapSharedWRAM(WRAMCnt);
++ 
++-        InitTimings();
++-        SetGBASlotTimings();
+++        if (!ARM9.DeferTimings || ExMemCnt[0] != old_exmem0 || ExMemCnt[1] != old_exmem1 ||
+++            WifiWaitCnt != old_wifiwait || (PowerControl7 & 0x0002) != (old_pc7 & 0x0002))
+++        {
+++            InitTimings();
+++            SetGBASlotTimings();
++ 
++-        UpdateWifiTimings();
+++            UpdateWifiTimings();
+++        }
++     }
++ 
++     for (int i = 0; i < 8; i++)
+ diff --git a/src/NDSCart.cpp b/src/NDSCart.cpp
+ index 35394c9..e197f94 100644
+ --- a/src/NDSCart.cpp
