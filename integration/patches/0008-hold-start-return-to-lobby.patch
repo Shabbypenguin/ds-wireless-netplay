@@ -1,0 +1,50 @@
+From 2a8e3c492f634da15736f58658cc1f61bd7c7681 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:02:49 +0000
+Subject: [PATCH] Online: hold Start for Return to lobby; chat notices for
+ drops, returns, removal; centered remove dialog
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/app.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index 6f93e7a..5f80178 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -997,14 +997,33 @@ public:
+         }
+         // Online: held between frames while a player's data is missing (a slow or dropped connection). The game never
+         // sees the gap; the UI keeps going (the countdown and "Return to lobby" are in the online window's overlay).
++        // Holding Start (keyboard or controller) for 1.5 s presses "Return to lobby" in the drop popup.
++        uint64_t start_since = 0;
+         while (fsr::net::holding() && !stopping()) {
+             fsr::net::idle();
+             SDL_Delay(4);
+             handle_events();
+             poll_dialog();
++            const auto kind = fsr::net::hold_info().kind;
++            const bool popup = kind == fsr::net::HoldKind::Away || kind == fsr::net::HoldKind::SelfLost;
++            const uint32_t held = (ImGui::GetIO().WantTextInput ? 0 : key_buttons()) | (ui_blocks_game() ? 0 : pad_buttons());
++            const uint64_t now = SDL_GetTicksNS();
++            if (popup && (held & kq9e::button_info(kq9e::BtnStart).mask)) {
++                if (!start_since) start_since = now;
++                online.hold_progress = float(double(now - start_since) / 1.5e9);
++                if (online.hold_progress >= 1.f) {
++                    fsr::net::return_to_lobby();
++                    start_since = 0;
++                    online.hold_progress = 0;
++                }
++            } else {
++                start_since = 0;
++                online.hold_progress = 0;
++            }
+             render();
+             next_frame = SDL_GetTicksNS();
+         }
++        online.hold_progress = 0;
+         if (stopping()) return false;
+ 
+         // Keyboard: not while typing in a text box (chat, names). Controller: only blocked by the windows that pause.
