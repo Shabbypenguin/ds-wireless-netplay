@@ -1854,6 +1854,7 @@ static void apply_input(const RbInput& in) {
 bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     Service& s = svc();
     if (!g_rt || !s.rb_mode()) {
+        if (g_rt && g_rerun) g_rt->set_skip_draw(false);
         g_rerun = false;
         for (RbSlot& r : g_ring) r.used = false;
         return false;
@@ -1904,9 +1905,11 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
         s.rb_load(slot.snap);
         host_frame = slot.host_frame;
         g_rerun = true;
+        g_rt->set_skip_draw(true);  // frames run again are not shown: not drawn either
         return true;
     }
     s.rb_note_save(double(now_us() - save_us) / 1000.0);
+    g_rt->set_skip_draw(g_rerun);
     return g_rerun;
 }
 
