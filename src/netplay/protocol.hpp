@@ -9,7 +9,7 @@
 
 namespace fsr::net {
 
-constexpr uint16_t kProtocol = 3;
+constexpr uint16_t kProtocol = 4;
 constexpr int kMaxSeats = 4;
 constexpr int kNameLen = 16;
 constexpr int kRoomLen = 16;
@@ -32,13 +32,43 @@ enum RelayType : uint8_t {
     kPing = 11,      // relay: u32 token; the client answers kPong (the relay measures each seat's ping)
     kPong = 12,      // client: u32 token, echoed
     kStatus = 13,    // client: u8 room status (shown in the room list)
+    kKick = 14,      // client (room host only): u8 seat; the relay removes that player (kRefused kKicked to them)
+    kDataTo = 15,    // client: u8 seat mask, payload: like kData but only for those seats (the rest are reached directly)
+    kPeers = 16,     // relay: u32 room key, then per seat: public endpoint, local endpoint (see Endpoint), every second
+    kLocalAddr = 17, // client: Endpoint: its address on its own network (for players behind the same router)
+};
+
+// Packets sent straight between players (not through the relay), once the relay has told them where the others are.
+// Every one carries the room key the relay gave the room, so a stranger's packets are ignored.
+enum DirectType : uint8_t {
+    kP2PProbe = 32,  // u8 from seat, u32 room key, u32 nonce: "can you hear me?" (sent to every known endpoint)
+    kP2PAck = 33,    // u8 from seat, u32 room key, u32 nonce echoed
+    kP2PData = 34,   // u8 from seat, u32 room key, payload (as in kDataFrom)
+};
+
+// An address: 16 bytes (IPv6, or IPv4 as ::ffff:a.b.c.d), u16 port (host order, little-endian on the wire); all zero
+// when unknown.
+struct Endpoint {
+    uint8_t ip[16] = {};
+    uint16_t port = 0;
+    bool valid() const { return port != 0; }
+    bool operator==(const Endpoint& o) const { return port == o.port && std::memcmp(ip, o.ip, 16) == 0; }
 };
 
 // A seat whose player went silent (dropped) is kept this long so they can come back to it; the game waits for them.
 constexpr int kAwaySeconds = 3;       // silent this long: shown as away
 constexpr int kSeatHoldSeconds = 60;  // then the seat is given up (the game's group ends)
 
-enum Refusal : uint8_t { kRoomFull = 1, kWrongProtocol = 2, kWrongPassword = 3, kNoSuchRoom = 4 };
+enum Refusal : uint8_t {
+    kRoomFull = 1,
+    kWrongProtocol = 2,
+    kWrongPassword = 3,
+    kNoSuchRoom = 4,
+    kKicked = 5,      // the room host removed you (you cannot rejoin that room for a while)
+    kBanned = 6,      // this relay does not accept your address
+    kRelayBusy = 7,   // the relay is at its room limit
+    kTooMany = 8,     // too many seats or new rooms from your address
+};
 enum RoomStatus : uint8_t { kRoomLobby = 0, kRoomPlaying = 1 };
 
 // What a relay keeps of a room password: never the password itself. Not strong security (UDP is unencrypted).
@@ -58,6 +88,7 @@ enum AppType : uint8_t {
     kDrop = 5,         // u32 session, u8 AID mask: give up on these players now ("Return to lobby")
     kHash = 6,         // u32 session, u32 step, u8 n, n x u32: hashes of the shared game state at that step (desync check)
     kChat = 7,         // u8 length, text (UTF-8)
+    kPaths = 8,        // u16 direct round trip ms to each seat (0xFFFF: through the relay), every 2 s
 };
 
 // Little helpers for building and reading packets.
@@ -67,6 +98,10 @@ struct Writer {
     void u16(uint16_t v) { u8(uint8_t(v)); u8(uint8_t(v >> 8)); }
     void u32(uint32_t v) { u16(uint16_t(v)); u16(uint16_t(v >> 16)); }
     void bytes(const void* p, size_t n) { b.insert(b.end(), (const uint8_t*)p, (const uint8_t*)p + n); }
+    void endpoint(const Endpoint& e) {
+        bytes(e.ip, 16);
+        u16(e.port);
+    }
     void str(const std::string& s, size_t n) {
         std::string t = s.substr(0, n);
         t.resize(n, '\0');
@@ -85,6 +120,12 @@ struct Reader {
     uint32_t u32() { uint32_t v = u16(); return v | (uint32_t(u16()) << 16); }
     void bytes(void* out, size_t k) {
         if (has(k)) { std::memcpy(out, p + i, k); i += k; } else std::memset(out, 0, k);
+    }
+    Endpoint endpoint() {
+        Endpoint e;
+        bytes(e.ip, 16);
+        e.port = u16();
+        return e;
     }
     std::string str(size_t k) {
         std::string s(k, '\0');

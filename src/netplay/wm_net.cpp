@@ -210,15 +210,58 @@ public:
     // The delay a group made now gets: the two players furthest from the relay set the worst one-way trip
     // (A -> relay -> B is about half of each one's round trip), plus 1 frame for jitter (a packet later than that
     // holds the game for a moment, it does not break anything).
+    // Pairs reached directly use half their own round trip instead (each player reports its direct round trips,
+    // kPaths); the worst pair sets the delay.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
-        std::vector<int> p;
-        for (int s = 0; s < kMaxSeats; s++)
-            if ((net.seat_mask() & (1u << s)) && net.seat_ping(s) >= 0) p.push_back(net.seat_ping(s));
-        if (p.empty()) return 4;
-        std::sort(p.rbegin(), p.rend());
-        const int one_way = (p[0] + (p.size() > 1 ? p[1] : p[0])) / 2;
-        return std::clamp(int((one_way * 60 + 999) / 1000) + 1, 2, 12);
+        const int me = net.seat();
+        auto rtt = [&](int a, int b) {  // a direct round trip between two seats, -1 if they go through the relay
+            int v = -1;
+            if (a == me) v = net.direct_rtt(b);
+            else if (b == me) v = net.direct_rtt(a);
+            auto it = paths.find(a);
+            if (it != paths.end() && it->second[size_t(b)] >= 0) v = std::max(v, it->second[size_t(b)]);
+            it = paths.find(b);
+            if (it != paths.end() && it->second[size_t(a)] >= 0) v = std::max(v, it->second[size_t(a)]);
+            return v;
+        };
+        int worst = -1;
+        for (int a = 0; a < kMaxSeats; a++)
+            for (int b = a + 1; b < kMaxSeats; b++) {
+                if (!(net.seat_mask() & (1u << a)) || !(net.seat_mask() & (1u << b))) continue;
+                const int d = rtt(a, b);
+                int one_way;
+                if (d >= 0) one_way = d / 2;
+                else if (net.seat_ping(a) >= 0 && net.seat_ping(b) >= 0) one_way = (net.seat_ping(a) + net.seat_ping(b)) / 2;
+                else continue;
+                worst = std::max(worst, one_way);
+            }
+        if (worst < 0) {  // alone in the room: as if a player like this one joined
+            if (me < 0 || net.seat_ping(me) < 0) return 4;
+            worst = net.seat_ping(me);
+        }
+        return std::clamp(int((worst * 60 + 999) / 1000) + 1, 2, 12);
+    }
+
+    // Each player's direct round trips to the others (kPaths), by seat; -1 = through the relay.
+    std::map<int, std::array<int, kMaxSeats>> paths;
+    uint64_t paths_sent_ms = 0;
+    void send_paths() {
+        const uint64_t t = now_ms();
+        if (t - paths_sent_ms < 2000 || !net.joined()) return;
+        paths_sent_ms = t;
+        Writer w;
+        w.u8(kPaths);
+        for (int s = 0; s < kMaxSeats; s++) w.u16(net.direct_rtt(s) >= 0 ? uint16_t(net.direct_rtt(s)) : 0xFFFF);
+        net.send(w.b);
+    }
+    void on_paths(int seat, Reader& r) {
+        std::array<int, kMaxSeats> v{};
+        for (int& x : v) {
+            const uint16_t u = r.u16();
+            x = u == 0xFFFF ? -1 : u;
+        }
+        if (!r.bad && seat >= 0 && seat < kMaxSeats) paths[seat] = v;
     }
 
     std::string seat_name(int seat) const {
@@ -513,7 +556,7 @@ public:
         w.u8(kBye);
         w.u32(parent ? session : target_session);
         w.bytes(mac.data(), 6);
-        net.send(w.b);
+        net.send(w.b, true);  // through the relay: must not be lost
     }
 
     void on_parent_state(int seat, Reader& r) {
@@ -556,7 +599,7 @@ public:
                     w.u8(kBye);
                     w.u32(ended_session);
                     w.bytes(mac.data(), 6);
-                    net.send(w.b);
+                    net.send(w.b, true);  // through the relay: must not be lost
                 }
         parents[seat] = p;
     }
@@ -657,7 +700,7 @@ public:
         w.u8(kDrop);
         w.u32(sess);
         w.u8(uint8_t(1u << aid));
-        net.send(w.b);
+        net.send(w.b, true);  // through the relay: must not be lost
         log("told aid %d of session %08x it was dropped\n", aid, sess);
     }
 
@@ -728,6 +771,17 @@ public:
     // counts, so every console agrees) to come back.
     void watch_group() {
         if (dead) return;
+        // Not in the room any more (removed by the room host, or refused on rejoin): the group is over here.
+        if (wm_online && !net.joined() && !net.reconnecting() && (parent ? !children.empty() : connected)) {
+            log("out of the room: group ends\n");
+            if (parent) {
+                std::vector<Child> drop = children;
+                for (const Child& ch : drop) child_lost(ch, ch.seat);
+            } else {
+                parent_lost();
+            }
+            return;
+        }
         if (parent) {
             for (const Child& ch : children)
                 if (ch.seat >= 0 && (!(net.seat_mask() & (1u << ch.seat)) || net.seat_away(ch.seat) >= kSeatHoldSeconds))
@@ -747,6 +801,10 @@ public:
             Reader r(msg.data() + 1, msg.size() - 1);
             if (msg[0] == kChat) {
                 on_chat(seat, r);
+                continue;
+            }
+            if (msg[0] == kPaths) {
+                on_paths(seat, r);
                 continue;
             }
             if (msg[0] == kSteps) drop_reply(msg);
@@ -787,7 +845,7 @@ public:
         w.u8(kChat);
         w.u8(uint8_t(t.size()));
         w.bytes(t.data(), t.size());
-        net.send(w.b);
+        net.send(w.b, true);  // through the relay: must not be lost
         add_chat(net.seat_name(net.seat()).empty() ? name : net.seat_name(net.seat()), t, false);
         chat_unread--;
     }
@@ -833,7 +891,7 @@ public:
         w.u8(kDrop);
         w.u32(parent ? session : target_session);
         w.u8(uint8_t(m));
-        net.send(w.b);
+        net.send(w.b, true);  // through the relay: must not be lost
         give_up(m, false);
     }
 
@@ -1263,6 +1321,7 @@ public:
     void frame_tick(NtrCpu* c) {
         frame++;
         cpu = c;
+        send_paths();
         if (!wm_online) {
             pump(nullptr);  // chat only
             return;

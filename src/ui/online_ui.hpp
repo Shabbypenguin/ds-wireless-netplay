@@ -50,6 +50,8 @@ private:
     char chat_buf_[201] = "";
     bool chat_scroll_ = false, chat_refocus_ = false;
     size_t chat_seen_ = 0;
+    int kick_seat_ = -1;
+    std::string kick_name_;
     // room members, for "joined / left the room" lines
     uint8_t last_mask_ = 0;
     std::string last_names_[4];
