@@ -198,6 +198,22 @@ breaking.
 - **Room chat** in the Online play window (relayed as program messages; no relay change), with join / leave notices
   and chat shown as messages when the window is closed.
 
+
+### 4.8 Direct connections (opt-in)
+
+Off by default: every packet goes through the relay, and no player learns another's IP address.
+
+- "Allow direct connections" (Preferences, General; settings.ini `direct = on|off`). The client tells the relay
+  (`kDirect`); the relay shares a player's public and local addresses (`kPeers`) only between players who both allow
+  it. A player who leaves it off is never sent anyone's address, and nobody is sent theirs. Old clients never send
+  `kDirect`, so they count as off.
+- Between two players who allow it, each probes the other's addresses (`kP2PProbe`/`kP2PAck`, with the room key) and
+  game data goes straight between them where the routers allow it (`kP2PData`; the rest through the relay with
+  `kDataTo`). Chat, leaving and drop notices always go through the relay.
+- Turning it off mid-game: the client forgets the addresses and paths, stops answering probes, tells the relay (which
+  re-announces, so the others drop the path at once); game data already in flight is still taken. Tested: off at
+  frame 2200 of a game, play continued on the relay without a hold, in sync.
+- On reclaiming a seat after a drop, the relay forgets the setting until the client says it again.
 ## 5. Failure behaviour
 
 | Situation | Result |

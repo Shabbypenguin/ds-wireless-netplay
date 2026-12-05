@@ -59,6 +59,7 @@ struct RbInput {
 };
 void rollback_attach(ntr::Runtime* rt);
 void set_rollback(bool on);
+void set_direct(bool on);  // allow direct connections (shares this player's address with others who allow them)
 bool rollback_available();
 bool rollback_for_new_group();  // a group made now would use rollback (every player has it on)
 bool rollback_too_slow();       // turned off this session: this PC could not keep up
