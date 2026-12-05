@@ -1,0 +1,231 @@
+From 565120f52b82cab144651053195459f4b993b169 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 03:06:26 +0000
+Subject: [PATCH] Online play window, relay-measured auto delay, clean leave
+
+- Online play side window: name, saved relays, room browser (open/locked),
+  create/join with password, room view with per-seat ping and leave.
+- Relay protocol 2: room names, password hashes, room list, relay pings
+  each seat; delay is computed from the two highest pings, no override.
+- Leaving drops the player from the sets; WM status block updated for
+  END_MP/END_PARENT/RESET so both sides return to Create/Join.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UX6hAu3rxPzr1xrRp89ydQ
+---
+ kq9e/CMakeLists.txt   |  2 +-
+ kq9e/app.cpp          | 18 +++++++++++-------
+ kq9e/app_settings.cpp | 21 +++++++++++++++++++++
+ kq9e/app_settings.hpp |  9 +++++++++
+ kq9e/kq9e_hooks.cpp   | 27 ++-------------------------
+ 5 files changed, 44 insertions(+), 33 deletions(-)
+
+diff --git a/kq9e/CMakeLists.txt b/kq9e/CMakeLists.txt
+index 5f2b2c8..849a460 100644
+--- a/kq9e/CMakeLists.txt
++++ b/kq9e/CMakeLists.txt
+@@ -92,7 +92,7 @@ target_include_directories(kq9e_imgui PUBLIC ${KQ9E_IMGUI})
+ target_compile_definitions(kq9e_imgui PUBLIC IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
+ target_link_libraries(kq9e_imgui PUBLIC SDL3::SDL3-static)
+ 
+-add_executable(FourSwordsRecomp WIN32 app.cpp app_settings.cpp setup.cpp kq9e_hooks.cpp module_loader.cpp
++add_executable(FourSwordsRecomp WIN32 app.cpp app_settings.cpp online_ui.cpp setup.cpp kq9e_hooks.cpp module_loader.cpp
+                ${CMAKE_SOURCE_DIR}/game/src/process.cpp ${KQ9E_ASSETS})
+ target_include_directories(FourSwordsRecomp PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src
+                            ${CMAKE_SOURCE_DIR}/game/src ${CMAKE_SOURCE_DIR}/third_party/melonDS/src)
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index 9514dfc..db8d664 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -32,6 +32,8 @@
+ #include "backends/imgui_impl_sdlrenderer3.h"
+ #include "imgui.h"
+ #include "module_loader.hpp"
++#include "netplay/wm_net.hpp"
++#include "online_ui.hpp"
+ #include "ntr/runtime.hpp"
+ #include "setup.hpp"
+ 
+@@ -131,6 +133,7 @@ public:
+ 
+     // UI state
+     bool show_prefs = false, show_about = false;
++    kq9e::OnlineWindow online{settings, [this] { settings_changed(); }, [this](const std::string& m) { notify(m); }};
+     enum PrefsTab { TabNone = -1, TabVideo, TabAudio, TabControls, TabGeneral };
+     int open_tab = TabNone;       // select this Preferences tab on the next frame
+     bool menu_forced = false;     // Esc in fullscreen
+@@ -340,7 +343,7 @@ public:
+ 
+     bool menu_visible() const {
+         if (!settings.fullscreen) return true;
+-        if (menu_forced || show_prefs || show_about || confirm != Confirm::None) return true;
++        if (menu_forced || show_prefs || show_about || online.open || confirm != Confirm::None) return true;
+         float mx, my;
+         SDL_GetMouseState(&mx, &my);
+         return my < 32.f;
+@@ -698,10 +701,7 @@ public:
+             ImGui::EndMenu();
+         }
+         if (ImGui::BeginMenu("Multiplayer")) {
+-            ImGui::MenuItem("Host a game...", nullptr, false, false);
+-            ImGui::MenuItem("Join a game...", nullptr, false, false);
+-            ImGui::Separator();
+-            ImGui::TextDisabled("Online play is coming in a later update.");
++            online.menu_items();
+             ImGui::EndMenu();
+         }
+         if (ImGui::BeginMenu("Preferences")) {
+@@ -789,7 +789,7 @@ public:
+             if (ImGui::BeginTabItem("General", nullptr, tab_flags(TabGeneral))) {
+                 changed |= ImGui::Checkbox("Pause the game while menus are open", &settings.pause_in_menus);
+                 ImGui::PushTextWrapPos(0);
+-                ImGui::TextDisabled("While this window or a dialog is open, the game waits.");
++                ImGui::TextDisabled("While this window or a dialog is open, the game waits (not while playing online).");
+                 ImGui::Spacing();
+                 ImGui::TextDisabled("Settings are saved in settings.ini next to the program.");
+                 ImGui::PopTextWrapPos();
+@@ -948,6 +948,9 @@ public:
+         draw_prefs();
+         draw_help();
+         draw_confirm();
++        online.tick();
++        online.draw();
++        online.draw_overlay();
+         draw_message();
+         ImGui::Render();
+ 
+@@ -984,7 +987,8 @@ public:
+         render();
+ 
+         // Paused while a window or dialog is open: keep drawing the UI until it closes.
+-        while (settings.pause_in_menus && ui_blocks_game() && !stopping()) {
++        // (Never while playing online: the others would wait too.)
++        while (settings.pause_in_menus && !fsr::net::online() && ui_blocks_game() && !stopping()) {
+             SDL_Delay(15);
+             handle_events();
+             poll_dialog();
+diff --git a/kq9e/app_settings.cpp b/kq9e/app_settings.cpp
+index 9504054..a4c7d7d 100644
+--- a/kq9e/app_settings.cpp
++++ b/kq9e/app_settings.cpp
+@@ -186,6 +186,8 @@ std::string pad_input_label(PadInput p, PadFamily f) {
+ Settings::Settings() {
+     reset_keys();
+     reset_pad();
++    // No public relay yet: a relay on this PC (fsr-relay) for testing. Players add others in Online play.
++    relays = {{"This PC (fsr-relay)", "127.0.0.1", 27400}};
+ }
+ 
+ void Settings::reset_keys() {
+@@ -200,6 +202,7 @@ void Settings::reset_pad() {
+ 
+ Settings load_settings(const std::filesystem::path& path) {
+     Settings s;
++    bool relays_read = false;  // the file's relay list replaces the defaults
+     std::ifstream in(path);
+     std::string line, section;
+     while (std::getline(in, line)) {
+@@ -248,6 +251,20 @@ Settings load_settings(const std::filesystem::path& path) {
+             }
+         } else if (section == "general") {
+             if (key == "pause_in_menus") s.pause_in_menus = to_bool(val, s.pause_in_menus);
++        } else if (section == "online") {
++            // relay = name | host | port   (one line per saved relay)
++            if (key == "name") s.player_name = val.substr(0, 16);
++            else if (key == "relay_index") s.relay_index = to_int(val, 0, 0, 63);
++            else if (key == "relay") {
++                if (!relays_read) s.relays.clear();
++                relays_read = true;
++                Settings::Relay r;
++                const size_t a = val.find('|'), b = a == std::string::npos ? a : val.find('|', a + 1);
++                r.name = trim(val.substr(0, a));
++                if (a != std::string::npos) r.host = trim(val.substr(a + 1, b == std::string::npos ? b : b - a - 1));
++                if (b != std::string::npos) r.port = uint16_t(to_int(trim(val.substr(b + 1)), 27400, 1, 65535));
++                if (!r.host.empty()) s.relays.push_back(r);
++            }
+         }
+     }
+     return s;
+@@ -260,6 +277,10 @@ bool save_settings(const std::filesystem::path& path, const Settings& s) {
+         if (!out) return false;
+         out << "# Four Swords Recomp preferences (also editable in the program: Preferences menu)\n\n";
+         out << "[general]\npause_in_menus = " << s.pause_in_menus << "\n\n";
++        out << "# Online play. relay = name | host | port (one line per saved relay)\n[online]\nname = " << s.player_name
++            << "\nrelay_index = " << s.relay_index << "\n";
++        for (const auto& r : s.relays) out << "relay = " << r.name << " | " << r.host << " | " << r.port << "\n";
++        out << "\n";
+         out << "[video]\nlayout = " << layout_key(s.layout) << "\nswap_screens = " << s.swap_screens
+             << "\ninteger_scale = " << s.integer_scale << "\nsmooth = " << s.smooth << "\nfullscreen = " << s.fullscreen
+             << "\nscreen_gap = " << s.screen_gap << "\nwindow_w = " << s.window_w << "\nwindow_h = " << s.window_h
+diff --git a/kq9e/app_settings.hpp b/kq9e/app_settings.hpp
+index bef2d1f..457ec94 100644
+--- a/kq9e/app_settings.hpp
++++ b/kq9e/app_settings.hpp
+@@ -7,6 +7,7 @@
+ #include <cstdint>
+ #include <filesystem>
+ #include <string>
++#include <vector>
+ 
+ namespace kq9e {
+ 
+@@ -58,6 +59,14 @@ struct Settings {
+     PadInput swap_pad{PadInput::Button, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
+     // Behaviour
+     bool pause_in_menus = true;  // the game waits while Preferences or a dialog is open
++    // Online play
++    std::string player_name;     // shown to others in rooms (empty: "Player")
++    struct Relay {
++        std::string name, host;
++        uint16_t port = 27400;
++    };
++    std::vector<Relay> relays;   // saved relays; the first run gets a placeholder entry
++    int relay_index = 0;         // the one last used
+ 
+     Settings();                  // defaults
+     void reset_keys();
+diff --git a/kq9e/kq9e_hooks.cpp b/kq9e/kq9e_hooks.cpp
+index c44ce2e..a706c23 100644
+--- a/kq9e/kq9e_hooks.cpp
++++ b/kq9e/kq9e_hooks.cpp
+@@ -35,7 +35,7 @@ constexpr uint32_t kInputRing = 0x02134C90;   // u16[4][16]
+ constexpr uint32_t kPadNow = 0x0212C56C;      // u16[4]: buttons used this frame
+ constexpr uint32_t kPadTrig = 0x0212C564;     // u16[4]: newly pressed this frame
+ int input_delay() {
+-    if (fsr::net::enabled()) return fsr::net::input_delay();
++    if (const int nd = fsr::net::input_delay(); nd != 2) return nd;
+     static const int d = [] {
+         const char* e = std::getenv("KQ9E_INPUT_DELAY");
+         int v = e ? std::atoi(e) : 2;
+@@ -251,30 +251,7 @@ extern "C" void kq9e_svc_LZ77UnCompReadNormalWrite8bit(NtrCpu* c) { ntr_swi(c, 0
+ namespace kq9e {
+ 
+ void* find_hook(const char* name) {
+-    // Online play from the environment (testing): KQ9E_NET=host:port/room/name, KQ9E_NET_DELAY=steps.
+-    static const bool net_from_env = [] {
+-        const char* e = std::getenv("KQ9E_NET");
+-        if (!e) return false;
+-        fsr::net::NetConfig cfg;
+-        std::string v = e;
+-        const size_t slash = v.find('/');
+-        std::string hp = v.substr(0, slash);
+-        if (const size_t colon = hp.rfind(':'); colon != std::string::npos) {
+-            cfg.relay_port = uint16_t(std::atoi(hp.c_str() + colon + 1));
+-            hp.resize(colon);
+-        }
+-        cfg.relay_host = hp;
+-        if (slash != std::string::npos) {
+-            std::string rest = v.substr(slash + 1);
+-            const size_t s2 = rest.find('/');
+-            cfg.room = rest.substr(0, s2);
+-            if (s2 != std::string::npos) cfg.name = rest.substr(s2 + 1);
+-        }
+-        if (const char* d = std::getenv("KQ9E_NET_DELAY")) cfg.delay = std::atoi(d);
+-        fsr::net::enable(cfg);
+-        return true;
+-    }();
+-    (void)net_from_env;
++    fsr::net::init_from_env();  // online play's frame clock; KQ9E_NET joins a room for testing
+     struct Hook {
+         const char* name;
+         void* fn;

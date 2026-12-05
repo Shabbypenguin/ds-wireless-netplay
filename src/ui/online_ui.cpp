@@ -1,0 +1,376 @@
+#include "online_ui.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "imgui.h"
+#include "netplay/wm_net.hpp"
+
+namespace kq9e {
+
+namespace net = fsr::net;
+using net::NetClient;
+
+namespace {
+void copy_to(char* dst, size_t n, const std::string& s) {
+    std::snprintf(dst, n, "%s", s.c_str());
+}
+std::string relay_label(const Settings::Relay& r) {
+    return (r.name.empty() ? r.host : r.name) + "  (" + r.host + ":" + std::to_string(r.port) + ")";
+}
+}  // namespace
+
+void OnlineWindow::use_relay(int index) {
+    if (settings_.relays.empty()) return;
+    index = std::clamp(index, 0, int(settings_.relays.size()) - 1);
+    const Settings::Relay& r = settings_.relays[size_t(index)];
+    NetClient& c = net::client();
+    if (settings_.relay_index != index) {
+        settings_.relay_index = index;
+        save_();
+    }
+    if (c.is_open() && c.relay() == r.host + ":" + std::to_string(r.port)) return;
+    if (!c.open(r.host, r.port)) notify_("Relay: " + c.error());
+    selected_room_ = -1;
+    last_list_ms_ = 0;
+}
+
+void OnlineWindow::menu_items() {
+    NetClient& c = net::client();
+    if (ImGui::MenuItem("Online play...", nullptr, open)) {
+        open = !open;
+        if (open) opened_ms_ = net::now_ms();
+    }
+    if (c.joined()) {
+        ImGui::TextDisabled("In room \"%s\" (%d players)", c.room().c_str(), __builtin_popcount(c.seat_mask()));
+        if (ImGui::MenuItem("Leave room")) {
+            if (net::group_active()) want_leave_ = open = true;
+            else c.leave();
+        }
+    }
+}
+
+void OnlineWindow::tick() {
+    if (!name_loaded_) {
+        name_loaded_ = true;
+        net::set_player_name(settings_.player_name);
+        copy_to(name_buf_, sizeof name_buf_, settings_.player_name);
+    }
+    const std::string e = net::last_event();
+    if (!e.empty()) notify_(e);
+}
+
+void OnlineWindow::draw_overlay() {
+    const std::string w = net::wait_status();
+    if (w.empty()) return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 8), ImGuiCond_Always, ImVec2(0.5f, 0.f));
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    ImGui::Begin("##netwait", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+    ImGui::TextColored(ImVec4(1.f, 0.85f, 0.4f, 1.f), "%s", w.c_str());
+    ImGui::End();
+}
+
+void OnlineWindow::draw() {
+    draw_popups();
+    if (!open) return;
+    const float em = ImGui::GetFontSize();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 8, vp->WorkPos.y + 8), ImGuiCond_FirstUseEver, ImVec2(1.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(em * 24, em * 26), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Online play", &open, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+    // Your name
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Your name");
+    ImGui::SameLine(em * 6);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##name", "Player", name_buf_, sizeof name_buf_)) {
+        settings_.player_name = name_buf_;
+        net::set_player_name(settings_.player_name);
+        save_();
+    }
+    draw_relays();
+    ImGui::Separator();
+    if (net::client().joined()) draw_room();
+    else draw_browser();
+    ImGui::End();
+}
+
+void OnlineWindow::draw_relays() {
+    const float em = ImGui::GetFontSize();
+    if (settings_.relays.empty()) settings_.relays = Settings().relays;
+    const int idx = std::clamp(settings_.relay_index, 0, int(settings_.relays.size()) - 1);
+    NetClient& c = net::client();
+    const bool in_room = c.room_state() != NetClient::RoomState::None && c.room_state() != NetClient::RoomState::Refused;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Relay");
+    ImGui::SameLine(em * 6);
+    ImGui::BeginDisabled(in_room);
+    ImGui::SetNextItemWidth(-em * 7.5f);
+    if (ImGui::BeginCombo("##relay", relay_label(settings_.relays[size_t(idx)]).c_str())) {
+        for (int i = 0; i < int(settings_.relays.size()); i++)
+            if (ImGui::Selectable(relay_label(settings_.relays[size_t(i)]).c_str(), i == idx)) use_relay(i);
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Add")) {
+        editing_relay_ = -1;
+        relay_name_[0] = relay_host_[0] = 0;
+        relay_port_ = 27400;
+        want_relay_ = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Edit")) {
+        editing_relay_ = idx;
+        const auto& r = settings_.relays[size_t(idx)];
+        copy_to(relay_name_, sizeof relay_name_, r.name);
+        copy_to(relay_host_, sizeof relay_host_, r.host);
+        relay_port_ = r.port;
+        want_relay_ = true;
+    }
+    ImGui::EndDisabled();
+    if (!c.is_open() && !in_room) use_relay(idx);
+}
+
+void OnlineWindow::draw_browser() {
+    const float em = ImGui::GetFontSize();
+    NetClient& c = net::client();
+    const uint64_t t = net::now_ms();
+    if (c.is_open() && t - last_list_ms_ > 3000) {
+        c.request_rooms();
+        last_list_ms_ = t;
+    }
+    if (c.room_state() == NetClient::RoomState::Joining) {
+        ImGui::Text("Joining \"%s\"...", c.room().c_str());
+        if (ImGui::Button("Cancel")) c.leave();
+        return;
+    }
+    if (c.room_state() == NetClient::RoomState::Refused) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", c.error().c_str());
+
+    const auto& rooms = c.rooms();
+    const bool heard = c.rooms_time_ms() != 0 && t - c.rooms_time_ms() < 10000;
+    ImGui::TextDisabled("%s", !c.is_open() ? "Relay not set." : !heard ? (t - opened_ms_ > 4000 ? "No answer from the relay." : "Asking the relay...")
+                              : rooms.empty() ? "No rooms yet: create one."
+                                              : "Rooms on this relay:");
+    if (ImGui::BeginTable("rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
+                          ImVec2(0, em * 11))) {
+        ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 3.5f);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < int(rooms.size()); i++) {
+            const net::RoomInfo& r = rooms[size_t(i)];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::PushID(i);
+            if (ImGui::Selectable(r.name.c_str(), selected_room_ == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                selected_room_ = i;
+                if (ImGui::IsMouseDoubleClicked(0) && r.players < 4 && !net::offline_wireless_active()) {
+                    join_room_ = r.name;
+                    if (r.locked) want_password_ = true;
+                    else c.join(r.name, net::player_name(), "", false);
+                }
+            }
+            ImGui::PopID();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.host.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%d/4", r.players);
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s%s", r.locked ? "Locked" : "Open", r.status == fsr::net::kRoomPlaying ? ", playing" : "");
+        }
+        ImGui::EndTable();
+    }
+    const bool busy = net::offline_wireless_active();
+    ImGui::BeginDisabled(busy || !c.is_open());
+    const bool can_join = selected_room_ >= 0 && selected_room_ < int(rooms.size()) && rooms[size_t(selected_room_)].players < 4;
+    ImGui::BeginDisabled(!can_join);
+    if (ImGui::Button("Join")) {
+        const auto& r = rooms[size_t(selected_room_)];
+        join_room_ = r.name;
+        if (r.locked) want_password_ = true;
+        else c.join(r.name, net::player_name(), "", false);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Create room...")) {
+        copy_to(room_name_, sizeof room_name_, net::player_name() + "'s room");
+        password_[0] = 0;
+        want_create_ = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    ImGui::PushTextWrapPos(0);
+    if (busy)
+        ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "The game's local wireless is on. Back out of the game's multiplayer "
+                                                     "menu to join a room.");
+    ImGui::TextDisabled("Everyone in a room plays together: join a room here first, then use the game's own "
+                        "multiplayer menu (Create a group / Join a group).");
+    ImGui::PopTextWrapPos();
+}
+
+void OnlineWindow::draw_room() {
+    const float em = ImGui::GetFontSize();
+    NetClient& c = net::client();
+    ImGui::Text("Room \"%s\"", c.room().c_str());
+    ImGui::SameLine();
+    if (ImGui::Button("Leave room")) {
+        if (net::group_active()) want_leave_ = true;
+        else c.leave();
+    }
+    if (ImGui::BeginTable("seats", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 2);
+        ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 4);
+        ImGui::TableHeadersRow();
+        for (int s = 0; s < 4; s++) {
+            if (!(c.seat_mask() & (1u << s))) continue;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%d", s + 1);
+            ImGui::TableNextColumn();
+            std::string n = c.seat_name(s).empty() ? "Player" : c.seat_name(s);
+            if (s == c.seat()) n += " (you)";
+            if (s == c.host_seat()) n += " - room host";
+            ImGui::TextUnformatted(n.c_str());
+            ImGui::TableNextColumn();
+            if (c.seat_ping(s) >= 0) ImGui::Text("%d ms", c.seat_ping(s));
+            else ImGui::TextDisabled("...");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    ImGui::PushTextWrapPos(0);
+    const bool playing = net::group_delay() > 0;
+    if (playing) {
+        ImGui::Text("Group playing: %d players, input delay %d frames (%d ms)", net::group_players(),
+                    net::group_delay(), net::group_delay() * 1000 / 60);
+    } else {
+        const int d = net::auto_delay();
+        ImGui::Text("Input delay for a new group: %d frames (%d ms)", d, d * 1000 / 60);
+    }
+    ImGui::TextDisabled("Set automatically from everyone's ping when the group is made. Each button press takes "
+                        "this long to show up, for everyone alike; if the network gets slower than this, the game slows "
+                        "down rather than breaking.");
+    if (!playing) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Now start the game's multiplayer: one player chooses Create a group, the others Join a group.");
+    }
+    ImGui::PopTextWrapPos();
+}
+
+void OnlineWindow::draw_popups() {
+    NetClient& c = net::client();
+    const float em = ImGui::GetFontSize();
+    if (want_create_) {
+        ImGui::OpenPopup("Create room");
+        want_create_ = false;
+    }
+    if (want_password_) {
+        ImGui::OpenPopup("Room password");
+        want_password_ = false;
+        password_[0] = 0;
+    }
+    if (want_relay_) {
+        ImGui::OpenPopup("Relay");
+        want_relay_ = false;
+    }
+    if (want_leave_) {
+        ImGui::OpenPopup("Leave room?");
+        want_leave_ = false;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const ImVec2 mid(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f);
+    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Create room", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(em * 14);
+        ImGui::InputText("Room name", room_name_, sizeof room_name_);
+        ImGui::SetNextItemWidth(em * 14);
+        ImGui::InputTextWithHint("Password", "none (open room)", password_, sizeof password_, ImGuiInputTextFlags_Password);
+        ImGui::TextDisabled("Up to 4 players.");
+        ImGui::BeginDisabled(room_name_[0] == 0);
+        if (ImGui::Button("Create")) {
+            c.join(room_name_, net::player_name(), password_, true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Room password", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("\"%s\" is locked.", join_room_.c_str());
+        ImGui::SetNextItemWidth(em * 14);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        const bool enter = ImGui::InputText("Password", password_, sizeof password_,
+                                            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::Button("Join") || enter) {
+            c.join(join_room_, net::player_name(), password_, false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            join_room_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Relay", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(em * 14);
+        ImGui::InputTextWithHint("Name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
+        ImGui::SetNextItemWidth(em * 14);
+        ImGui::InputTextWithHint("Address", "host name or IP", relay_host_, sizeof relay_host_);
+        ImGui::SetNextItemWidth(em * 6);
+        ImGui::InputInt("Port", &relay_port_, 0);
+        relay_port_ = std::clamp(relay_port_, 1, 65535);
+        ImGui::BeginDisabled(relay_host_[0] == 0);
+        if (ImGui::Button("Save")) {
+            Settings::Relay r{relay_name_, relay_host_, uint16_t(relay_port_)};
+            if (editing_relay_ >= 0 && editing_relay_ < int(settings_.relays.size())) settings_.relays[size_t(editing_relay_)] = r;
+            else {
+                settings_.relays.push_back(r);
+                editing_relay_ = int(settings_.relays.size()) - 1;
+            }
+            save_();
+            net::client().close();
+            use_relay(editing_relay_);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (editing_relay_ >= 0 && settings_.relays.size() > 1 && ImGui::Button("Remove")) {
+            settings_.relays.erase(settings_.relays.begin() + editing_relay_);
+            settings_.relay_index = 0;
+            save_();
+            net::client().close();
+            use_relay(0);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Leave room?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(em * 20);
+        ImGui::TextUnformatted("A group is playing. Leaving ends the game's multiplayer session for everyone in it.");
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button("Leave")) {
+            c.leave();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Stay")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+}  // namespace kq9e

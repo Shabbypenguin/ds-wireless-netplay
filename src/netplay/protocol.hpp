@@ -9,7 +9,7 @@
 
 namespace fsr::net {
 
-constexpr uint16_t kProtocol = 1;
+constexpr uint16_t kProtocol = 2;
 constexpr int kMaxSeats = 4;
 constexpr int kNameLen = 16;
 constexpr int kRoomLen = 16;
@@ -17,15 +17,31 @@ constexpr size_t kMaxPacket = 1200;
 
 // Relay packets (first byte).
 enum RelayType : uint8_t {
-    kJoin = 1,       // client: u16 protocol, room[16], name[16]
+    kJoin = 1,       // client: u16 protocol, room[16], name[16], u32 password hash (0 none), u8 create if missing
     kData = 2,       // client: payload, for every other seat in the room
     kDataFrom = 3,   // relay: u8 seat, payload
     kLeave = 4,      // client: leaving the room
     kKeepalive = 5,  // client: still here (every second when idle)
-    kWelcome = 6,    // relay: u8 your seat, u8 seat mask, names[4][16]
-    kRoom = 7,       // relay: u8 seat mask, names[4][16] (when it changes, and every few seconds)
-    kRefused = 8,    // relay: u8 reason (1 room full, 2 protocol)
+    kWelcome = 6,    // relay: u8 your seat, then as kRoom
+    kRoom = 7,       // relay: u8 seat mask, names[4][16], u8 host seat, u16 ping ms[4] (every second)
+    kRefused = 8,    // relay: u8 reason (see Refusal)
+    kList = 9,       // client: u16 protocol; asks for the room list (no room needed)
+    kRooms = 10,     // relay: u8 count, then per room: name[16], host name[16], u8 seat mask, u8 locked, u8 status
+    kPing = 11,      // relay: u32 token; the client answers kPong (the relay measures each seat's ping)
+    kPong = 12,      // client: u32 token, echoed
+    kStatus = 13,    // client: u8 room status (shown in the room list)
 };
+
+enum Refusal : uint8_t { kRoomFull = 1, kWrongProtocol = 2, kWrongPassword = 3, kNoSuchRoom = 4 };
+enum RoomStatus : uint8_t { kRoomLobby = 0, kRoomPlaying = 1 };
+
+// What a relay keeps of a room password: never the password itself. Not strong security (UDP is unencrypted).
+inline uint32_t password_hash(const std::string& room, const std::string& password) {
+    if (password.empty()) return 0;
+    uint32_t h = 2166136261u;
+    for (char ch : "fsr:" + room + ":" + password) h = (h ^ uint8_t(ch)) * 16777619u;
+    return h ? h : 1;
+}
 
 // Messages between programs, inside kData/kDataFrom (first byte).
 enum AppType : uint8_t {

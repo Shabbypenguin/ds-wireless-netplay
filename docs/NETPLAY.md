@@ -152,24 +152,33 @@ Bandwidth, worst case (4 players, 60 packets/s each, ~150 bytes per packet with 
 36 KB/s into the relay and 110 KB/s out (each packet goes to 3 others), under 1 Mbit/s, about 0.4 GB per hour of
 play. CPU use is negligible.
 
-### 4.5 App UI
+### 4.5 App UI (built)
 
-- **Multiplayer → Host online**: creates a room, shows the code (copy button).
-- **Multiplayer → Join online**: enter a code.
-- Room panel (side panel or window, toggled by a hotkey): seats P1–P4, names, ping, status (in menus /
-  recruiting / in a group / playing), chat.
-- In game, the host uses Create a group as usual; joiners use Select group and see only their room's group.
+**Multiplayer → Online play...** opens a side window:
 
-### 4.6 Planned later: room browser, passwords, saved relays
+- **Your name** and **Relay**: a saved list of relays (name, host, port) with Add / Edit / Remove, stored in the
+  `[online]` section of `settings.ini` with the last one used. Default entry: a relay on this PC.
+- **Rooms on this relay**: name, host, players (n/4), open or locked, refreshed every 3 s. Join (or double-click)
+  asks for the password when the room is locked; **Create room...** takes a name and an optional password.
+- **In a room**: seats with names, the room host and each player's ping as the relay measures it, the input delay
+  (for the group playing, or the one a new group would get), and **Leave room** (asks first if a group is playing).
+- The game's own menus do the rest: one player chooses Create a group, the others Join a group, and only see
+  groups in their room. Pausing is off while online.
+- Room chat and moderation (kick, ban) are not built yet.
 
-- **Room browser** (side window): the relay lists its rooms with name, host, players (n/4), open or locked, and
-  status (in lobby / playing). Same UDP port and protocol as the game traffic.
-- **Password-protected rooms**: the client sends a salted hash, never the password; the relay checks it before
-  seating. A lock for friends, not strong security (UDP is unencrypted).
-- **Saved relays**: a relay list in `settings.ini` (name + address), the project's public relay as the default
-  entry, the last one used remembered. Anyone can run a relay; the program is published with the project.
-- **Room chat**, with basic moderation for public relays (host can kick; relay operator can ban an address).
-- Relays carry no game data, ROMs or saves, and use no Nintendo names or logos.
+Passwords go to the relay as a hash, never in clear. It keeps friends out of each other's rooms; it is not strong
+security (UDP is unencrypted). Relays carry no game data, ROMs or saves, and use no Nintendo names or logos.
+
+### 4.6 Input delay (automatic)
+
+The relay pings every seat once a second and reports each seat's ping (worst of the last 10) to the room. When the
+host's game starts a group, the delay is worked out from the two highest pings and fixed for that group; the other
+consoles take the host's value:
+
+    delay = clamp(ceil((p1 + p2) / 2 * 60 / 1000) + 2, 2, 12) frames
+
+There is no manual setting. If the network gets slower than the delay during play, the game slows down instead of
+breaking.
 
 ## 5. Failure behaviour
 
@@ -177,8 +186,8 @@ play. CPU use is negligible.
 |---|---|
 | Packet loss | Covered by the 8-step redundancy; long loss → waiting |
 | One player slow | Everyone waits for that player (lockstep) |
-| Player quits or drops | Others see "communication error" or return to group select, as on hardware |
-| Host drops | Room ends for everyone; the relay keeps the room so the host can recreate the group |
+| Player leaves the room or drops (6 s silence) | Their data stops, as when a DS goes out of range; the game ends the session for everyone with "Connection to the group has been lost" and returns to Create / Join. The room stays, so a new group can be made |
+| Host drops | Same; the relay hands "room host" to the next seat |
 | Version mismatch | Refused at join with a message |
 | Desync (should not happen) | Logged with the step number; session continues, players warned |
 
@@ -240,6 +249,15 @@ Tests (headless copies on one Linux machine, scripted buttons, emulated wireless
 Found on the way: a group closed with WM_SetEntry must stop taking players (a third player who joined after the
 host pressed Begin was stuck in the joining scene), and children need the parent's beacons (above).
 
-Not done yet: leaving and rejoining mid-session (BYE / timeouts, roster removal), the host leaving, picking the
-delay from the measured ping, the room/lobby UI, a real internet test. Phase 3 (relay hardening, room list) and
-phase 4 (UI) are next.
+Later additions (protocol 2): room names, password hashes, a room list, relay-measured ping, automatic delay, the
+Online play window (4.5, 4.6), and leaving: a player who leaves is dropped from the sets from the next unused step,
+and both consoles return cleanly to Create / Join (the WM status block must also be updated for END_MP,
+END_PARENT and RESET, or the game loops on RESET). Retested after these changes:
+
+| Players | Delay | Added lag | Result |
+|---|---|---|---|
+| 2 | auto (6) | 50 ms ±15 ms | Identical every frame, full speed |
+| 3 | 6 | none | Identical on all three consoles (1,047 full sets) |
+| 2 | auto | none, via the window | Create locked room, wrong and right password, group to color select, leave mid-session: both back at Create / Join |
+
+Not done yet: a real internet test, the public relay, chat.

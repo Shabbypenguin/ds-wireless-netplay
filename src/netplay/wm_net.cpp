@@ -101,6 +101,7 @@ struct RemoteParent {
     uint32_t session = 0;
     std::array<uint8_t, 6> mac{};
     bool open = false;
+    bool alive = true;  // false once the group ended (a player left): its children leave too
     int delay = 2;
     std::vector<uint8_t> bss;
     std::vector<Child> children;
@@ -110,9 +111,16 @@ struct RemoteParent {
 
 class Service {
 public:
-    NetConfig cfg;
     NetClient net;
+    std::string name = "Player";
+    int fixed_delay = 0;  // testing: KQ9E_NET_DELAY
     std::array<uint8_t, 6> mac{};
+    bool wm_online = false;   // the game's WM was turned on while online: this file answers it until it is off
+    bool wm_offline = false;  // the game's WM is on through the emulated hardware
+    bool dead = false;        // the group ended (someone left): DataSharing gives no data, the game ends its session
+    std::string event;
+    uint64_t wait_since = 0;
+    std::string waiting_for;
 
     // WM state
     uint32_t status = 0, cb_buf = 0;
@@ -156,15 +164,37 @@ public:
     int state_timer = 0;
 
     // ---------------------------------------------------------------------------------------------------------
-    void start() {
-        std::random_device rd;
-        std::mt19937 rng(rd());
-        mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())};
-        session = uint32_t(rng()) | 1;
-        ds_delay = std::clamp(cfg.delay, 2, 12);
-        if (!net.start(cfg.relay_host, cfg.relay_port, cfg.room, cfg.name))
-            std::fprintf(stderr, "net: %s\n", net.error().c_str());
-        log("mac %02x:%02x:%02x:%02x:%02x:%02x, delay %d\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ds_delay);
+    std::mt19937 rng{std::random_device{}()};
+
+    Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; }
+
+    // The delay a group made now gets: the two players furthest from the relay set the worst one-way trip
+    // (A -> relay -> B is about half of each one's round trip), plus 2 frames for jitter and the frame in flight.
+    int auto_delay() const {
+        if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
+        std::vector<int> p;
+        for (int s = 0; s < kMaxSeats; s++)
+            if ((net.seat_mask() & (1u << s)) && net.seat_ping(s) >= 0) p.push_back(net.seat_ping(s));
+        if (p.empty()) return 4;
+        std::sort(p.rbegin(), p.rend());
+        const int one_way = (p[0] + (p.size() > 1 ? p[1] : p[0])) / 2;
+        return std::clamp(int((one_way * 60 + 999) / 1000) + 2, 2, 12);
+    }
+
+    std::string seat_name(int seat) const {
+        const std::string& n = seat >= 0 ? net.seat_name(seat) : std::string();
+        return n.empty() ? "a player" : n;
+    }
+
+    // Everything about the running group goes away (a new StartParent or StartConnect starts over).
+    void reset_group() {
+        parent = connecting = connected = false;
+        children.clear();
+        roster.clear();
+        steps.clear();
+        ds_running = ds_step_known = false;
+        dead = false;
+        wait_since = 0;
     }
 
     uint32_t mac_lo() const { return uint32_t(mac[0]) | uint32_t(mac[1]) << 8 | uint32_t(mac[2]) << 16 | uint32_t(mac[3]) << 24; }
@@ -248,7 +278,9 @@ public:
             return;
         }
         case kApiStartParent: {
+            reset_group();
             parent = true;
+            session = uint32_t(rng()) | 1;
             entry_open = true;
             state = kStParent;
             Callback cb;
@@ -295,6 +327,7 @@ public:
             return;
         }
         case kApiStartConnect: {
+            reset_group();
             const uint32_t bss = a[1];
             for (int i = 0; i < 6; i++) target[size_t(i)] = uint8_t(ntr_rd8(c, bss + 4 + uint32_t(i)));
             target_session = 0;
@@ -321,38 +354,51 @@ public:
             push(cb);
             return;
         }
-        case kApiEndMp:
+        case kApiEndMp: {
             state = parent ? kStParent : kStChild;
-            push(simple(api));
+            Callback cb = simple(api);
+            cb.status = {{0x000, state}, {0x00c, 0}};
+            push(cb);
             return;
-        case kApiEndParent:
+        }
+        case kApiEndParent: {
+            send_bye();
             parent = false;
             state = kStIdle;
             children.clear();
-            push(simple(api));
-            send_bye();
+            Callback cb = simple(api);
+            cb.status = {{0x000, kStIdle}, {0x030, 0}, {0x034, 0}, {0x038, 0}, {0x03c, 0}, {0x0c0, 1}};
+            cb.status16 = {{0x182, 0}};
+            push(cb);
             return;
+        }
         case kApiDisconnect:
-            connected = connecting = false;
-            state = kStIdle;
-            push(simple(api));
+        case kApiReset: {
             send_bye();
-            return;
-        case kApiReset:
-            parent = connected = connecting = false;
+            connected = connecting = parent = false;
             children.clear();
             state = kStIdle;
-            send_bye();
-            push(simple(api));
+            Callback cb = simple(api);
+            cb.status = {{0x000, kStIdle}, {0x00c, 0}, {0x030, 0}, {0x034, 0}, {0x038, 0}, {0x03c, 0}, {0x0c0, 1}};
+            cb.status16 = {{0x182, 0}, {0x188, 0}};
+            push(cb);
             return;
-        case kApiPowerOff:
+        }
+        case kApiPowerOff: {
             state = kStReady;
-            push(simple(api));
+            Callback cb = simple(api);
+            cb.status = {{0x000, kStReady}};
+            push(cb);
             return;
-        case kApiDisable:
+        }
+        case kApiDisable: {
             state = 0;
-            push(simple(api));
+            reset_group();
+            Callback cb = simple(api);
+            cb.status = {{0x000, 0}};
+            push(cb);
             return;
+        }
         default:
             push(simple(api));
             return;
@@ -385,7 +431,8 @@ public:
         w.u8(kParentState);
         w.u32(session);
         w.bytes(mac.data(), 6);
-        w.u8(entry_open && children.size() < 3 ? 1 : 0);
+        w.u8(entry_open && !dead && children.size() < 3 ? 1 : 0);
+        w.u8(dead ? 0 : 1);
         w.u8(uint8_t(ds_delay));
         const auto b = bss_desc(c);
         w.u16(uint16_t(b.size()));
@@ -394,6 +441,7 @@ public:
         for (const Child& ch : children) {
             w.bytes(ch.mac.data(), 6);
             w.u8(uint8_t(ch.aid));
+            w.u8(uint8_t(ch.seat));
             w.u32(ch.from_step);
         }
         const size_t n = std::min<size_t>(roster.size(), 8);
@@ -428,6 +476,7 @@ public:
         p.session = r.u32();
         r.bytes(p.mac.data(), 6);
         p.open = r.u8() != 0;
+        p.alive = r.u8() != 0;
         p.delay = r.u8();
         const uint16_t bl = r.u16();
         if (bl > 256) return;
@@ -438,6 +487,7 @@ public:
             Child ch;
             r.bytes(ch.mac.data(), 6);
             ch.aid = r.u8();
+            ch.seat = int8_t(r.u8());
             ch.from_step = r.u32();
             p.children.push_back(ch);
         }
@@ -458,7 +508,7 @@ public:
         std::array<uint8_t, 6> cm{}, pm{};
         r.bytes(cm.data(), 6);
         r.bytes(pm.data(), 6);
-        if (r.bad || !parent || pm != mac || (want && want != session)) return;
+        if (r.bad || !parent || dead || pm != mac || (want && want != session)) return;
         for (Child& ch : children)
             if (ch.mac == cm) {
                 ch.last_ms = now_ms();
@@ -509,7 +559,10 @@ public:
         const uint32_t sess = r.u32();
         const uint8_t aid = r.u8();
         const int n = r.u8();
-        if (aid >= kMaxAids || sess != (parent ? session : target_session)) return;
+        if (aid >= kMaxAids || dead || sess != (parent ? session : target_session)) return;
+        if (parent)
+            for (Child& ch : children)
+                if (ch.aid == aid) ch.last_ms = now_ms();
         for (int i = 0; i < n; i++) {
             const uint32_t st = r.u32();
             std::array<uint8_t, kPayloadSize> pl{};
@@ -524,6 +577,81 @@ public:
         }
     }
 
+    void on_bye(int seat, Reader& r) {
+        const uint32_t sess = r.u32();
+        std::array<uint8_t, 6> m{};
+        r.bytes(m.data(), 6);
+        if (r.bad) return;
+        if (parent && sess == session) {
+            for (const Child& ch : children)
+                if (ch.mac == m) return child_lost(ch, seat);
+        } else if (connected && sess == target_session && m == target) {
+            parent_lost();
+        }
+    }
+
+    // A player left the group (Back on the recruit screen, quit, lost connection). As on the hardware, their data
+    // just stops: from the first set this console has not used yet, the group is everyone else, and the game reacts
+    // the way it does to a console going out of range. Their last payloads go out once more so the others can
+    // finish the sets before that.
+    void child_lost(Child ch, int seat) {
+        event = seat_name(seat >= 0 ? seat : ch.seat) + " left the group.";
+        children.erase(std::remove_if(children.begin(), children.end(), [&](const Child& x) { return x.aid == ch.aid; }),
+                       children.end());
+        const uint32_t from = ds_step_known ? ds_step - uint32_t(std::min<uint32_t>(ds_step, uint32_t(ds_delay))) : 0;
+        uint16_t bm = roster.empty() ? 1 : roster.back().bitmap;
+        bm = uint16_t(bm & ~(1u << ch.aid));
+        roster.push_back({std::max(from, roster.empty() ? 0u : roster.back().from), bm});
+        log("child aid %d left: out of the group from step %u\n", ch.aid, roster.back().from);
+        // Forward what we have of theirs for the steps before.
+        Writer w;
+        w.u8(kSteps);
+        w.u32(session);
+        w.u8(uint8_t(ch.aid));
+        std::vector<uint32_t> list;
+        for (uint32_t st = from >= 16 ? from - 16 : 0; st < from; st++) {
+            auto it = steps.find(st);
+            if (it != steps.end() && (it->second.present & (1u << ch.aid))) list.push_back(st);
+        }
+        w.u8(uint8_t(list.size()));
+        for (uint32_t st : list) {
+            w.u32(st);
+            w.bytes(steps[st].p[ch.aid].data(), kPayloadSize);
+        }
+        net.send(w.b);
+        const auto& cm = ch.mac;
+        Callback cb;
+        cb.words = {{0, kApiStartParent}, {1, 0x13}, {2, 9u | (uint32_t(cm[0]) | uint32_t(cm[1]) << 8) << 16},
+                    {3, uint32_t(cm[2]) | uint32_t(cm[3]) << 8 | uint32_t(cm[4]) << 16 | uint32_t(cm[5]) << 24},
+                    {4, ch.aid}, {11, sizes()}};
+        cb.status16 = {{0x182, connected_bitmap()}};
+        push(cb);
+    }
+
+    void parent_lost() {
+        if (dead) return;
+        dead = true;
+        RemoteParent* p = my_parent();
+        event = (p ? seat_name(p->seat) : std::string("The host")) + " ended the group.";
+        log("parent gone: group ends\n");
+        Callback cb;
+        cb.words = {{0, kApiStartConnect}, {1, 0}, {2, 9u | uint32_t(my_aid) << 16}};
+        push(cb);
+    }
+
+    void watch_group() {
+        if (dead) return;
+        const uint64_t t = now_ms();
+        if (parent) {
+            for (const Child& ch : children)
+                if ((ch.seat >= 0 && !(net.seat_mask() & (1u << ch.seat))) || t - ch.last_ms > 6000)
+                    return child_lost(ch, ch.seat);
+        } else if (connected) {
+            RemoteParent* p = my_parent();
+            if (!p || !p->alive || t - p->last_ms > 6000 || !(net.seat_mask() & (1u << p->seat))) parent_lost();
+        }
+    }
+
     void pump(NtrCpu* c) {
         int seat;
         std::vector<uint8_t> msg;
@@ -534,6 +662,7 @@ public:
             case kParentState: on_parent_state(seat, r); break;
             case kChildState: on_child_state(c, seat, r); break;
             case kSteps: on_steps(seat, r); break;
+            case kBye: on_bye(seat, r); break;
             default: break;
             }
         }
@@ -650,6 +779,35 @@ public:
 
     uint16_t my_aid_now() const { return parent ? 0 : my_aid; }
 
+    int seat_of_aid(int aid) {
+        if (parent) {
+            if (aid == 0) return net.seat();
+            for (const Child& ch : children)
+                if (ch.aid == aid) return ch.seat;
+            return -1;
+        }
+        RemoteParent* p = my_parent();
+        if (!p) return -1;
+        if (aid == 0) return p->seat;
+        for (const Child& ch : p->children)
+            if (ch.aid == aid) return ch.seat;
+        return -1;
+    }
+
+    std::string missing_names(uint16_t bits) {
+        std::string out;
+        for (int a = 0; a < kMaxAids; a++)
+            if (bits & (1u << a)) out += (out.empty() ? "" : ", ") + seat_name(seat_of_aid(a));
+        return out;
+    }
+
+    int players() const {
+        if (parent) return 1 + int(children.size());
+        for (const auto& [seat, p] : parents)
+            if (p.mac == target) return 1 + int(p.children.size());
+        return connected ? 2 : 0;
+    }
+
     void send_steps() {
         const uint16_t aid = my_aid_now();
         Writer w;
@@ -673,6 +831,7 @@ public:
 
     uint32_t ds_step_call(NtrCpu* c, uint32_t send, uint32_t set) {
         if (!ds_running) return 3;  // ILLEGAL_STATE
+        if (dead) return kErrNoDataset;  // the game notices within a second and ends its session
         if (!parent && !connected) return kErrNoDataset;
         if (!ds_step_known) {
             ds_step = parent ? 0 : ds_first_set;
@@ -699,17 +858,22 @@ public:
         // Wait for it: the game must not see a step without data (it counts those, and after about a second of
         // them ends the session), so a network slower than the delay slows the game down instead. Only a much
         // longer silence returns "no data yet".
-        const uint64_t until = now_ms() + 1000;
+        const uint64_t until = now_ms() + 250;
         while (true) {
             auto it = steps.find(js);
-            if (it != steps.end() && (it->second.present & need) == need) break;
-            if (now_ms() >= until) {
+            const uint16_t have = it != steps.end() ? it->second.present : 0;
+            if ((have & need) == need) break;
+            if (!wait_since) wait_since = now_ms();
+            if (now_ms() >= until || dead) {
+                waiting_for = missing_names(uint16_t(need & ~have));
                 send_steps();
-                return kErrNoDataset;  // not yet: the game calls again next frame
+                return kErrNoDataset;  // not yet: the game calls again next frame (about 60 of these in a row end it)
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             pump(c);
+            watch_group();
         }
+        wait_since = 0;
         // As the hardware: aidBitmap is the session's (StartDataSharing), receivedBitmap who sent; each AID's data
         // at its place among aidBitmap's bits (WM_GetSharedDataAddress).
         const StepData& sd = steps[js];
@@ -743,6 +907,16 @@ public:
 
     void frame_tick(NtrCpu* c) {
         frame++;
+        if (!wm_online) {
+            int seat;
+            std::vector<uint8_t> msg;
+            while (net.poll(seat, msg)) {
+            }
+            return;
+        }
+        watch_group();
+        if (frame % 120 == 0 && net.seat() == net.host_seat())
+            net.set_room_status(ds_running && players() > 1 && !dead ? kRoomPlaying : kRoomLobby);
         if (frame % 120 == 0)
             log("frame %d: state %u queue %zu busy %u ds %u step %u\n", frame, state, queue.size(),
                 rd16(c, kBusyFlag) & 1u, ds_running, ds_step);
@@ -774,61 +948,124 @@ public:
     }
 };
 
-std::unique_ptr<Service> g;
+Service& svc() {
+    static Service* s = new Service();  // lives for the program (the frame hook can run at exit)
+    return *s;
+}
 
 }  // namespace
 
-void enable(const NetConfig& cfg) {
-    g = std::make_unique<Service>();
-    g->cfg = cfg;
-    g->start();
-    ntr::nitro::set_frame_hook(&on_frame);
+NetClient& client() { return svc().net; }
+const std::string& player_name() { return svc().name; }
+void set_player_name(const std::string& name) { svc().name = name.empty() ? "Player" : name.substr(0, kNameLen); }
+bool online() { return svc().net.joined(); }
+bool offline_wireless_active() { return svc().wm_offline; }
+bool group_active() {
+    Service& s = svc();
+    return s.wm_online && !s.dead && (s.parent || s.connected);
+}
+int group_players() { return group_active() ? svc().players() : 0; }
+int group_delay() { return group_active() && svc().ds_running ? svc().ds_delay : 0; }
+int auto_delay() { return svc().auto_delay(); }
+std::string wait_status() {
+    Service& s = svc();
+    if (!s.wait_since || now_ms() - s.wait_since < 400 || s.waiting_for.empty()) return {};
+    return "Waiting for " + s.waiting_for + "...";
+}
+std::string last_event() {
+    std::string e;
+    std::swap(e, svc().event);
+    return e;
+}
+int input_delay() {
+    Service& s = svc();
+    return s.wm_online && s.ds_running ? s.ds_delay : 2;
 }
 
-bool enabled() { return g != nullptr; }
-int input_delay() { return g ? g->ds_delay : 2; }
+void init_from_env() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    ntr::nitro::set_frame_hook(&on_frame);
+    const char* e = std::getenv("KQ9E_NET");
+    if (const char* d = std::getenv("KQ9E_NET_DELAY")) svc().fixed_delay = std::atoi(d);
+    if (!e) return;
+    std::string v = e, host = "127.0.0.1", room = "test", name = "Player";
+    uint16_t port = 27400;
+    const size_t slash = v.find('/');
+    std::string hp = v.substr(0, slash);
+    if (const size_t colon = hp.rfind(':'); colon != std::string::npos) {
+        port = uint16_t(std::atoi(hp.c_str() + colon + 1));
+        hp.resize(colon);
+    }
+    host = hp;
+    if (slash != std::string::npos) {
+        std::string rest = v.substr(slash + 1);
+        const size_t s2 = rest.find('/');
+        room = rest.substr(0, s2);
+        if (s2 != std::string::npos) name = rest.substr(s2 + 1);
+    }
+    set_player_name(name);
+    if (!svc().net.open(host, port)) std::fprintf(stderr, "net: %s\n", svc().net.error().c_str());
+    svc().net.join(room, player_name(), "", true);
+}
 
 bool on_pxi_send(NtrCpu* c) {
-    if (!g || c->r[0] != kTagWm) return false;
-    g->command(c, c->r[1]);
-    g->deliver(c);
+    if (c->r[0] != kTagWm) return false;
+    Service& s = svc();
+    const uint16_t api = uint16_t(ntr_rd16(c, c->r[1]) & 0x7FFF);
+    if (!s.wm_online) {
+        if (api == kApiEnable && online()) {
+            s.wm_online = true;
+            s.wm_offline = false;
+        } else {
+            if (api == kApiEnable) s.wm_offline = true;
+            if (api == kApiDisable) s.wm_offline = false;
+            return false;  // the emulated hardware answers
+        }
+    }
+    s.command(c, c->r[1]);
+    if (api == kApiDisable) s.wm_online = false;
+    s.deliver(c);
     c->r[0] = 0;
     return true;
 }
 
 bool on_ds_start(NtrCpu* c) {
-    if (!g) return false;
+    Service& s = svc();
+    if (!s.wm_online) return false;
     const uint32_t info = c->r[0], aids = c->r[2], len = c->r[3];
     for (uint32_t o = 0; o < 0x820; o += 4) ntr_wr32(c, info + o, 0);
     ntr_wr16(c, info + 0x80e, aids);
     ntr_wr16(c, info + 0x810, len);
-    g->ds_running = true;
-    g->ds_aids = uint16_t(aids);
-    g->ds_step_known = false;
-    if (g->parent && g->roster.empty()) g->roster.push_back({0, 1});
-    log("DataSharing start (aids %x, %u bytes), %s\n", aids, len, g->parent ? "parent" : "child");
+    s.ds_running = true;
+    s.ds_step_known = false;
+    s.ds_aids = uint16_t(aids);
+    if (s.parent) {
+        s.ds_delay = s.auto_delay();  // children take the parent's (in its announcements)
+        if (s.roster.empty()) s.roster.push_back({0, 1});
+    }
+    log("DataSharing start (aids %x, %u bytes), %s, delay %d\n", aids, len, s.parent ? "parent" : "child", s.ds_delay);
     c->r[0] = 0;
     return true;
 }
 
 bool on_ds_step(NtrCpu* c) {
-    if (!g) return false;
-    c->r[0] = g->ds_step_call(c, c->r[1], c->r[2]);
-    static int n = 0;
-    if (n++ < 12) log("step call -> %u (step %u, frame %d)\n", c->r[0], g->ds_step, g->frame);
+    Service& s = svc();
+    if (!s.wm_online) return false;
+    c->r[0] = s.ds_step_call(c, c->r[1], c->r[2]);
     return true;
 }
 
 bool on_ds_end(NtrCpu* c) {
-    if (!g) return false;
-    g->ds_running = false;
+    Service& s = svc();
+    if (!s.wm_online) return false;
+    s.ds_running = false;
     log("DataSharing end\n");
     c->r[0] = 0;
     return true;
 }
 
-void on_frame(NtrCpu* c) {
-    if (g) g->frame_tick(c);
-}
+void on_frame(NtrCpu* c) { svc().frame_tick(c); }
 
 }  // namespace fsr::net
