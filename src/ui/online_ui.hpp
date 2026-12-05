@@ -1,0 +1,48 @@
+// Four Swords Recomp: the "Online play" window (relays, room browser, room). Drawn with Dear ImGui on the emulation
+// thread, like the rest of the UI.
+#pragma once
+
+#include <functional>
+#include <string>
+
+#include "app_settings.hpp"
+
+namespace kq9e {
+
+class OnlineWindow {
+public:
+    // settings: the program's settings (relays, player name); save: call after changing them; notify: a short
+    // message at the bottom of the window.
+    OnlineWindow(Settings& settings, std::function<void()> save, std::function<void(const std::string&)> notify)
+        : settings_(settings), save_(std::move(save)), notify_(std::move(notify)) {}
+
+    bool open = false;
+
+    void draw();          // the window (when open)
+    void draw_overlay();  // "Waiting for ..." over the game while the network holds it up
+    void tick();          // every frame: events from the online session (someone left, ...)
+    void menu_items();    // the Multiplayer menu's online entries
+
+private:
+    void use_relay(int index);
+    void draw_relays();
+    void draw_browser();
+    void draw_room();
+    void draw_popups();
+
+    Settings& settings_;
+    std::function<void()> save_;
+    std::function<void(const std::string&)> notify_;
+    int selected_room_ = -1;
+    uint64_t last_list_ms_ = 0, opened_ms_ = 0;
+    // popups
+    bool want_create_ = false, want_password_ = false, want_relay_ = false, want_leave_ = false;
+    int editing_relay_ = -1;  // -1: adding
+    char room_name_[17] = "", password_[33] = "", relay_name_[48] = "", relay_host_[128] = "";
+    int relay_port_ = 27400;
+    std::string join_room_;
+    char name_buf_[17] = "";
+    bool name_loaded_ = false;
+};
+
+}  // namespace kq9e

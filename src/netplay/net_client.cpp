@@ -49,10 +49,10 @@ void close_socket(intptr_t s) { ::close(int(s)); }
 #endif
 }  // namespace
 
-NetClient::~NetClient() { stop(); }
+NetClient::~NetClient() { close(); }
 
-bool NetClient::start(const std::string& host, uint16_t port, const std::string& room, const std::string& name) {
-    stop();
+bool NetClient::open(const std::string& host, uint16_t port) {
+    close();
     error_.clear();
     if (!winsock_ready()) return error_ = "network unavailable", false;
     addrinfo hints{};
@@ -72,27 +72,27 @@ bool NetClient::start(const std::string& host, uint16_t port, const std::string&
 #else
     fcntl(int(s), F_SETFL, fcntl(int(s), F_GETFL, 0) | O_NONBLOCK);
 #endif
-    std::memcpy(addr_.data(), res->ai_addr, std::min<size_t>(res->ai_addrlen, addr_.size()));
     addr_len_ = int(std::min<size_t>(res->ai_addrlen, addr_.size()));
+    std::memcpy(addr_.data(), res->ai_addr, size_t(addr_len_));
     freeaddrinfo(res);
     sock_ = s;
+    relay_ = host + ":" + ps;
     if (const char* l = std::getenv("FSR_NET_LAG_MS")) {
         lag_ms_ = std::atoi(l);
         if (const char* comma = std::strchr(l, ',')) jitter_ms_ = std::atoi(comma + 1);
     }
-    room_ = room;
-    name_ = name;
-    send_join();
+    last_recv_ms_ = now_ms();
     return true;
 }
 
-void NetClient::stop() {
+void NetClient::close() {
     if (sock_ < 0) return;
-    if (seat_ >= 0) send_raw({kLeave});
+    leave();
+    for (auto& d : delayed_) send_now(d.second);
+    delayed_.clear();
     close_socket(sock_);
     sock_ = -1;
-    seat_ = -1;
-    mask_ = 0;
+    rooms_.clear();
 }
 
 void NetClient::send_raw(const std::vector<uint8_t>& b) {
@@ -113,18 +113,50 @@ void NetClient::send_now(const std::vector<uint8_t>& b) {
     last_send_ms_ = now_ms();
 }
 
+void NetClient::request_rooms() {
+    Writer w;
+    w.u8(kList);
+    w.u16(kProtocol);
+    send_raw(w.b);
+}
+
+void NetClient::join(const std::string& room, const std::string& name, const std::string& password, bool create) {
+    leave();
+    room_ = room.substr(0, kRoomLen);
+    name_ = name.substr(0, kNameLen);
+    password_ = password_hash(room_, password);
+    create_ = create;
+    state_ = RoomState::Joining;
+    error_.clear();
+    send_join();
+}
+
 void NetClient::send_join() {
     Writer w;
     w.u8(kJoin);
     w.u16(kProtocol);
     w.str(room_, kRoomLen);
     w.str(name_, kNameLen);
+    w.u32(password_);
+    w.u8(create_ ? 1 : 0);
     send_raw(w.b);
     last_join_ms_ = now_ms();
 }
 
+void NetClient::leave() {
+    if (state_ == RoomState::Joined) send_raw({kLeave});
+    state_ = RoomState::None;
+    seat_ = -1;
+    mask_ = 0;
+    pings_ = {-1, -1, -1, -1};
+}
+
+void NetClient::set_room_status(uint8_t status) {
+    if (joined()) send_raw({kStatus, status});
+}
+
 void NetClient::send(const std::vector<uint8_t>& payload) {
-    if (seat_ < 0) return;
+    if (!joined()) return;
     std::vector<uint8_t> b;
     b.reserve(payload.size() + 1);
     b.push_back(kData);
@@ -141,16 +173,16 @@ void NetClient::tick() {
         } else {
             i++;
         }
-    // The relay announces the room every few seconds; silence means it restarted or the route changed: join again.
-    if (seat_ >= 0 && t - last_recv_ms_ > 8000) seat_ = -1;
-    if (seat_ < 0 && t - last_join_ms_ > 500) send_join();
-    if (seat_ >= 0 && t - last_send_ms_ > 1000) send_raw({kKeepalive});
+    // The relay announces the room every second; silence means it restarted or the route changed: join again.
+    if (state_ == RoomState::Joined && t - last_recv_ms_ > 8000) state_ = RoomState::Joining;
+    if (state_ == RoomState::Joining && t - last_join_ms_ > 500) send_join();
+    if (state_ == RoomState::Joined && t - last_send_ms_ > 1000) send_raw({kKeepalive});
 }
 
 bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
     if (sock_ < 0) return false;
     tick();
-    uint8_t buf[kMaxPacket + 16];
+    uint8_t buf[kMaxPacket + 64];
     while (true) {
         const auto n = ::recvfrom(socket_t(sock_), reinterpret_cast<char*>(buf), int(sizeof buf), 0, nullptr, nullptr);
         if (n <= 0) return false;
@@ -159,7 +191,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
         switch (r.u8()) {
         case kDataFrom:
             from_seat = r.u8();
-            if (r.bad || seat_ < 0) continue;
+            if (r.bad || !joined()) continue;
             payload.assign(buf + 2, buf + n);
             return true;
         case kWelcome:
@@ -169,18 +201,61 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
             const uint8_t m = r.u8();
             std::array<std::string, kMaxSeats> names;
             for (auto& nm : names) nm = r.str(kNameLen);
-            if (r.bad) continue;
+            const int host = r.u8();
+            std::array<int, kMaxSeats> pings{};
+            for (int& p : pings) {
+                const uint16_t v = r.u16();
+                p = v == 0xFFFF ? -1 : v;
+            }
+            if (r.bad || state_ == RoomState::None || state_ == RoomState::Refused) continue;
             if (welcome) {
                 seat_ = s;
-                last_recv_ms_ = now_ms();
+                state_ = RoomState::Joined;
             }
             mask_ = m;
             names_ = names;
+            host_seat_ = host;
+            pings_ = pings;
             continue;
         }
-        case kRefused:
-            error_ = r.u8() == 1 ? "the room is full" : "the relay runs a different version";
+        case kRefused: {
+            const uint8_t why = r.u8();
+            error_ = why == kRoomFull        ? "The room is full."
+                     : why == kWrongPassword ? "Wrong password."
+                     : why == kNoSuchRoom    ? "That room no longer exists."
+                                             : "The relay runs a different version of Four Swords Recomp.";
+            if (state_ == RoomState::Joining) state_ = RoomState::Refused;
             continue;
+        }
+        case kRooms: {
+            const int count = r.u8();
+            std::vector<RoomInfo> list;
+            for (int i = 0; i < count; i++) {
+                RoomInfo ri;
+                ri.name = r.str(kRoomLen);
+                ri.host = r.str(kNameLen);
+                const uint8_t m = r.u8();
+                for (int b = 0; b < kMaxSeats; b++) ri.players += (m >> b) & 1;
+                ri.locked = r.u8() != 0;
+                ri.status = r.u8();
+                if (r.bad) break;
+                list.push_back(ri);
+            }
+            if (!r.bad) {
+                rooms_ = std::move(list);
+                rooms_ms_ = now_ms();
+            }
+            continue;
+        }
+        case kPing: {
+            const uint32_t token = r.u32();
+            if (r.bad) continue;
+            Writer w;
+            w.u8(kPong);
+            w.u32(token);
+            send_raw(w.b);  // (with test lag, the relay's ping includes it, as a real slow link would)
+            continue;
+        }
         default: continue;
         }
     }

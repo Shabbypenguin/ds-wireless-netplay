@@ -1,27 +1,36 @@
 // Four Swords Recomp online play: a native stand-in for the ARM7 wireless service (WM) and for WM DataSharing, over
-// the relay connection. See docs/NETPLAY.md, section 4.
+// the relay connection. See docs/NETPLAY.md, section 4. Everything runs on the emulation thread (the app's UI too).
 #pragma once
 
 #include <cstdint>
 #include <string>
 
+#include "net_client.hpp"
 #include "ntr/recomp.h"
 
 namespace fsr::net {
 
-struct NetConfig {
-    std::string relay_host = "127.0.0.1";
-    uint16_t relay_port = 27400;
-    std::string room = "test";
-    std::string name = "Player";
-    int delay = 4;  // lockstep latency in steps = the game's input delay (2..12)
-};
+// The relay connection, shared by the UI (rooms) and the game (groups).
+NetClient& client();
+const std::string& player_name();
+void set_player_name(const std::string& name);
 
-// Turns online play on (before the game starts). The game's wireless then goes through the relay instead of the
-// emulated wireless hardware.
-void enable(const NetConfig& cfg);
-bool enabled();
-int input_delay();  // the game's input delay in frames (2 when online play is off)
+// In a room: the game's wireless goes through the relay instead of the emulated wireless hardware.
+bool online();
+// The game's own (offline) wireless is on: joining a room has to wait until the game leaves its multiplayer menus.
+bool offline_wireless_active();
+// A game group is running online (from the host's "Create a group" or a join, until it ends).
+bool group_active();
+int group_players();
+int group_delay();       // the running group's delay in frames, 0 when none
+int auto_delay();        // the delay a group made now would get, from the relay's pings
+std::string wait_status();  // "Waiting for <name>..." while the game waits on the network, else empty
+std::string last_event();   // the last thing worth telling the player ("<name> left the group"), clears on read
+
+int input_delay();  // the game's input delay in frames (2 when no group runs online)
+
+// Testing: KQ9E_NET=host:port/room/name (joins at start), KQ9E_NET_DELAY=frames (fixed delay).
+void init_from_env();
 
 // Hooks (kq9e/config/hooks.txt glue): return true when handled natively.
 bool on_pxi_send(NtrCpu* c);       // PXI_SendWordByFifo: tag-10 WM commands
