@@ -410,6 +410,7 @@ public:
         ds_step = s.ds_step;
         ds_step_known = s.ds_step_known;
         ds_delay = s.ds_delay;
+        if (delay_latched) ds_delay = menu_delay;  // rollback restore keeps the latched delay
     }
 
     // Desync check
@@ -491,6 +492,7 @@ public:
     uint32_t ds_first_set = 0;   // the first set this console returns
     int ds_delay = 2;
     int menu_delay = 4;        // RTT-derived delay negotiated at admission and frozen for the session
+    bool delay_latched = false;  // true once the session delay has been negotiated; never resampled afterwards
     uint16_t ds_aids = 0xF;
     std::vector<RosterChange> roster;
     struct StepData {
@@ -603,6 +605,10 @@ public:
         desync_strikes.clear();
         desync_warned = false;
         rbdbg_first_logged = false;
+        // A genuinely new session: drop the negotiated delay latch so it can be taken again.
+        delay_latched = false;
+        ds_delay = 2;
+        menu_delay = 4;
     }
 
     uint32_t mac_lo() const { return uint32_t(mac[0]) | uint32_t(mac[1]) << 8 | uint32_t(mac[2]) << 16 | uint32_t(mac[3]) << 24; }
@@ -988,10 +994,17 @@ public:
                 break;
             }
         if (children.empty()) {
-            menu_delay = auto_delay();
-            ds_delay = menu_delay;  // frozen for the DataSharing session
-            log("admission delay=%d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
-                net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
+            if (!delay_latched) {
+                menu_delay = auto_delay();
+                ds_delay = menu_delay;  // frozen for the DataSharing session
+                delay_latched = true;
+                log("delay latched at admission: %d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
+                    net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
+            } else {
+                // Latch already taken: keep the negotiated delay for the lifetime of the group.
+                ds_delay = menu_delay;
+                log("admission declined to retune delay (latched %d)\n", menu_delay);
+            }
         }
         // The child's data counts from a step far enough ahead that no console has used that set yet.
         ch.from_step = (ds_running ? ds_step : 0) + uint32_t(ds_delay) + 30;
@@ -1441,6 +1454,7 @@ public:
                     ds_first_set = ch.from_step;
                     menu_delay = p->menu_delay;
                     ds_delay = p->delay;
+                    delay_latched = true;  // adopted the parent's latched delay
                     group_rollback = p->rollback_mode == 1;
                     roster = p->roster;
                     state = kStChild;
@@ -2468,8 +2482,20 @@ bool on_ds_start(NtrCpu* c) {
     s.ds_step_known = false;
     s.ds_aids = uint16_t(aids);
     if (s.parent) {
-        s.menu_delay = s.auto_delay();  // children take the parent's (in its announcements)
-        s.ds_delay = s.menu_delay;
+        if (s.delay_latched) {
+            // Latch already taken: keep the negotiated delay for the lifetime of the group.
+            s.ds_delay = s.menu_delay;
+            log("DataSharing start declined to retune delay (latched %d)\n", s.menu_delay);
+        } else if (!s.children.empty()) {
+            s.menu_delay = s.auto_delay();  // children take the parent's (in its announcements)
+            s.ds_delay = s.menu_delay;
+            s.delay_latched = true;
+            log("delay latched at DataSharing start: %d\n", s.ds_delay);
+        } else {
+            // Solo: sample for responsiveness, but do not latch (no peer to negotiate with).
+            s.menu_delay = s.auto_delay();
+            s.ds_delay = s.menu_delay;
+        }
         if (s.roster.empty()) s.roster.push_back({0, 1});
     }
     log("DataSharing start (aids %x, %u bytes), %s, delay %d\n", aids, len, s.parent ? "parent" : "child", s.ds_delay);
