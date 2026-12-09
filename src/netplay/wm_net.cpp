@@ -1003,9 +1003,7 @@ public:
         if (children.empty()) {
             menu_delay = auto_delay();
             if (!in_play_phase) ds_delay = menu_delay;  // late join during gameplay keeps the gameplay delay
-            in_play_phase = in_play_phase;
             pending_delay = 0;
-            play_run = play_run;
             log("admission delay=%d (menu=%d, play=%d) (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, menu_delay, gameplay_delay, net.seat(),
                 net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
         }
@@ -1456,7 +1454,7 @@ public:
                     my_aid = ch.aid;
                     ds_first_set = ch.from_step;
                     menu_delay = p->menu_delay;
-                    ds_delay = menu_delay;
+                    ds_delay = p->delay;
                     in_play_phase = false;
                     pending_delay = 0;
                     play_run = 0;
@@ -1962,8 +1960,8 @@ public:
         // exactly on an enter-play/leave-play frame can be lost or doubled in guest edge detection.
         // Symmetric consoles stay in sync; only human-facing tap timing is affected.
         if (pending_delay && (rb_target == UINT32_MAX || rb_disabled)) {
-            log("delay switch: %d -> %d (menu=%d, play=%d, phase=%s)\n", ds_delay, pending_delay, menu_delay, gameplay_delay,
-                in_play_phase ? "play" : "menu");
+            log("delay switch: %d -> %d (menu=%d, play=%d, phase=%s) at step %u\n", ds_delay, pending_delay, menu_delay, gameplay_delay,
+                in_play_phase ? "play" : "menu", ds_step);
             ds_delay = pending_delay;
             pending_delay = 0;
         } else if (pending_delay) {
@@ -2035,7 +2033,7 @@ public:
                     bool allow_switch = false;
                     if (!host_ip) allow_switch = true;
                     else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;
-                    if (rb_target == UINT32_MAX && preds.empty() && allow_switch && desired != ds_delay && !pending_delay) {
+                    if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
                         pending_delay = desired;
                         log("phase boundary (consumed/guessed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
                             host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
@@ -2081,7 +2079,7 @@ public:
             bool allow_switch = false;
             if (!host_ip) allow_switch = true;  // leaving play: switch immediately (longer delay, no pipeline issue)
             else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;  // pipeline drained
-            if (rb_target == UINT32_MAX && preds.empty() && allow_switch && desired != ds_delay && !pending_delay) {
+            if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
                 pending_delay = desired;
                 log("phase boundary (consumed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
                     host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
