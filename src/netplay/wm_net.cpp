@@ -1002,10 +1002,10 @@ public:
             }
         if (children.empty()) {
             menu_delay = auto_delay();
-            ds_delay = menu_delay;
-            in_play_phase = false;
+            if (!in_play_phase) ds_delay = menu_delay;  // late join during gameplay keeps the gameplay delay
+            in_play_phase = in_play_phase;
             pending_delay = 0;
-            play_run = 0;
+            play_run = play_run;
             log("admission delay=%d (menu=%d, play=%d) (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, menu_delay, gameplay_delay, net.seat(),
                 net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
         }
