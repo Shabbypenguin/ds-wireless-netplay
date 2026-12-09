@@ -105,6 +105,11 @@ constexpr HashMaskRange kHashMask[] = {
     // state structs and an 8-byte sub-struct, written by fn_main_0208d240 on an AID-gated branch;
     // referenced only by the SFX trigger, the sound driver and init. Never read by simulation.
     {0x02176218u, 0x021762D8u, 0u, 0u},
+    // Visible off-screen indicator pointer table (0x0212C818..0x0212C828): uint32_t[4], seat-indexed,
+    // filled by fn_main_0206305c (type 0x10 per-frame update) storing (flags & 3) ? entity : 0 at
+    // 0x0212C818 + (seat << 2). Word index is the seat, so it is per-console by construction
+    // (P1's word 0 vs P2's word 1). Referenced exactly once (the store) and never read by simulation.
+    {0x0212C818u, 0x0212C828u, 0u, 0u},
 };
 
 static bool is_hash_masked(uint32_t addr) {
@@ -1856,8 +1861,8 @@ public:
         w.u32(step);
         w.u8(kHashRegions);
         for (uint32_t v : h.regions) w.u32(v);
-        w.u16(uint16_t(h.masked.size()));
-        if (!h.masked.empty()) w.bytes(h.masked.data(), h.masked.size());
+        w.u16(0);  // masked bytes are diagnostics only; sending them pushed kHash past kMaxPacket and the relay dropped every hash
+
         net.send(w.b);
         for (auto& [seat, m] : their_hashes) compare_hashes(seat);
     }
