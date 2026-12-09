@@ -9,7 +9,7 @@
 
 namespace fsr::net {
 
-constexpr uint16_t kProtocol = 4;
+constexpr uint16_t kProtocol = 5;
 constexpr int kMaxSeats = 4;
 constexpr int kNameLen = 16;
 constexpr int kRoomLen = 16;
