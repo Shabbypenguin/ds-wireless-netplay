@@ -2,7 +2,7 @@
 
 Quick reference for the desync and write-trace diagnostics in `kq9e/netplay/wm_net.cpp` and `runtime/src/runtime.cpp`.
 
-All `net:` diagnostics require `FSR_NET_LOG=1` (they log to `stderr`). `wrtrace` logs directly to `stderr` whenever enabled.
+All `net:` diagnostics are **on by default**: they are written to `stderr` and into the game's `log-<pid>.txt` beside the program. Set `FSR_NET_LOG=0` (also `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines; reportable events (desync, relay refusals, mod mismatch, admitted delay, DataSharing start) are always logged regardless. `wrtrace` logs directly to `stderr` whenever enabled.
 
 ---
 
@@ -11,12 +11,12 @@ All `net:` diagnostics require `FSR_NET_LOG=1` (they log to `stderr`). `wrtrace`
 ### `FSR_NET_HASH_EVERY=<N>`
 - **Where:** `kq9e/netplay/wm_net.cpp` (`hash_every()`)
 - **Default:** `60` steps (`kHashEvery`).
-- **Usage:** Set `FSR_NET_HASH_EVERY=1` (with `FSR_NET_LOG=1`) to hash and compare all 64 memory regions (`kDesyncBlocks`) at **every** `ds_step` instead of every 60 steps.
+- **Usage:** Set `FSR_NET_HASH_EVERY=1` to hash and compare all 64 memory regions (`kDesyncBlocks`) at **every** `ds_step` instead of every 60 steps (net diagnostics are on by default; `FSR_NET_LOG=0` silences the chatty ones).
 - **Related:** `FSR_RB_DEBUG=1` adds `desync hash at step <S> (preds <N>, first <M>)` and `hash for step <S> never settled` lines.
 
 ### `FSR_NET_RBDBG=1`
 - **Where:** `kq9e/netplay/wm_net.cpp` (`rbdbg_on()`)
-- **Usage:** Set `FSR_NET_RBDBG=1` (with `FSR_NET_LOG=1`) to dump memory blocks, per-seat inputs, RNG/entity snapshots, and rollback round-trip checks:
+- **Usage:** Set `FSR_NET_RBDBG=1` to dump memory blocks, per-seat inputs, RNG/entity snapshots, and rollback round-trip checks (net diagnostics are on by default; `FSR_NET_LOG=0` silences the chatty ones):
   - Dumps up to `kRbdbgMaxBlocks = 64` 256-byte blocks per desync event for every differing region.
   - Logs `swaplog` and `rnglog` at each `desync_check` step.
   - Logs `rbdbg rt` on every rollback `load_state` to verify the savestate round-trip is lossless.
@@ -44,8 +44,8 @@ All `net:` diagnostics require `FSR_NET_LOG=1` (they log to `stderr`). `wrtrace`
 - `net: frame <F>: state <st> queue <q> busy <b> ds <ds> step <S> link frame <lf>`  
   Periodic 120-frame heartbeat; maps local host `frame` to shared `ds_step`.
 - `net: desync check: step <S>, <D> regions differ from <seat>:<regions> (masked <M> bytes differ)`  
-  Emitted when >= 1 of the 64 regions (or masked presentation bytes) differs from `<seat>` at `ds_step` `<S>`.
-- `net: DESYNC with <seat> at step <S> (<D> of 64 regions differ:<regions>)`  
+  Emitted when >= 1 of the 64 regions differs from `<seat>` at `ds_step` `<S>`. The `masked <M> bytes differ` count is now always `0`: hash packets no longer carry the masked bytes (they pushed packets over the relay's size limit and silently disabled desync checks), so it carries no diagnostic value.
+- `net: DESYNC with <seat> at step <S> (this_seat=<N>, <D> of 64 regions differ:<regions>, masked <M> bytes differ, ds_delay=<delay>, rollback=<on|off>)`  
   Emitted once 3 consecutive checks (`desync_strikes >= 3`) have `diff >= 4`.
 - `net: rbdbgfirst step <S> seat <seat> regions <r0 r1 ...>`  
   First step where any region differed (logged once per session).
