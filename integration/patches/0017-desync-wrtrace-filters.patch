@@ -1,0 +1,156 @@
+From 384d748dee4303a17519f69b96713b09adce4653 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:25:44 -0500
+Subject: [PATCH] diag: add wrtrace filters and step-aligned desync_diff.py
+
+---
+ runtime/src/runtime.cpp | 71 ++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 60 insertions(+), 11 deletions(-)
+
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index c9c3937..7c87873 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -77,11 +77,20 @@ const char* last_fatal() { return g_last_fatal; }
+ static bool is_token(u32 pc) { return (pc & kFiberTokenMask) == kFiberTokenBase; }
+ 
+ static constexpr int kWrtraceMaxPages = 32;
++struct WrtraceRange {
++    uint32_t begin;
++    uint32_t end;
++};
+ static bool g_wrtrace_on = false;
+ static uint32_t g_wrtrace_pages[kWrtraceMaxPages] = {};
+ static int g_wrtrace_count = 0;
++static WrtraceRange g_wrtrace_ranges[kWrtraceMaxPages] = {};
++static int g_wrtrace_range_count = 0;
+ static uint64_t g_wrtrace_from = 0;
++static uint64_t g_wrtrace_to = UINT64_MAX;
+ static uint64_t g_wrtrace_frame = 0;
++static bool g_wrtrace_exact = false;
++static bool g_wrtrace_changes = false;
+ 
+ static void add_wrtrace_page(uint32_t page) {
+     if (g_wrtrace_count >= kWrtraceMaxPages) return;
+@@ -91,6 +100,11 @@ static void add_wrtrace_page(uint32_t page) {
+     g_wrtrace_pages[g_wrtrace_count++] = page;
+ }
+ 
++static void add_wrtrace_range(uint32_t begin, uint32_t end) {
++    if (g_wrtrace_range_count >= kWrtraceMaxPages || begin > end) return;
++    g_wrtrace_ranges[g_wrtrace_range_count++] = {begin, end};
++}
++
+ static void init_wrtrace() {
+     static bool inited = false;
+     if (inited) return;
+@@ -98,6 +112,15 @@ static void init_wrtrace() {
+     if (const char* from = std::getenv("FSR_NET_WRTRACE_FROM"); from && *from) {
+         g_wrtrace_from = std::strtoull(from, nullptr, 10);
+     }
++    if (const char* to = std::getenv("FSR_NET_WRTRACE_TO"); to && *to) {
++        g_wrtrace_to = std::strtoull(to, nullptr, 10);
++    }
++    if (const char* ex = std::getenv("FSR_NET_WRTRACE_EXACT"); ex && *ex && *ex != '0') {
++        g_wrtrace_exact = true;
++    }
++    if (const char* ch = std::getenv("FSR_NET_WRTRACE_CHANGES"); ch && *ch && *ch != '0') {
++        g_wrtrace_changes = true;
++    }
+     const char* env = std::getenv("FSR_NET_WRTRACE");
+     if (!env || !*env) return;
+     const char* p = env;
+@@ -107,6 +130,7 @@ static void init_wrtrace() {
+         char* end = nullptr;
+         const unsigned long addr = std::strtoul(p, &end, 16);
+         if (end == p) break;
++        uint32_t end_addr = uint32_t(addr);
+         const uint32_t start_page = uint32_t(addr) >> 12;
+         uint32_t end_page = start_page;
+         const char* q = end;
+@@ -117,12 +141,14 @@ static void init_wrtrace() {
+             char* end2 = nullptr;
+             const unsigned long addr2 = std::strtoul(q, &end2, 16);
+             if (end2 == q) break;
+-            end_page = uint32_t(addr2) >> 12;
++            end_addr = uint32_t(addr2);
++            end_page = end_addr >> 12;
+             p = end2;
+         } else {
+             p = end;
+         }
+         if (start_page <= end_page) {
++            add_wrtrace_range(uint32_t(addr), end_addr);
+             for (uint32_t page = start_page; g_wrtrace_count < kWrtraceMaxPages; ++page) {
+                 add_wrtrace_page(page);
+                 if (page == end_page) break;
+@@ -141,20 +167,43 @@ EntryRecord g_entries[64];
+ u32 g_entry_pos = 0;
+ }  // namespace
+ 
+-static inline void maybe_wrtrace(const NtrCpu* c, uint32_t a, uint32_t v) {
++static inline void maybe_wrtrace(const NtrCpu* c, uint32_t a, uint32_t v, uint32_t size) {
+     if (!g_wrtrace_on) return;
+-    if (g_wrtrace_frame < g_wrtrace_from) return;
++    if (g_wrtrace_frame < g_wrtrace_from || g_wrtrace_frame > g_wrtrace_to) return;
+     const uint32_t page = a >> 12;
++    bool page_hit = false;
+     for (int i = 0; i < g_wrtrace_count; ++i) {
+         if (g_wrtrace_pages[i] == page) {
+-            const uint32_t fn = g_entry_pos ? g_entries[(g_entry_pos - 1) % 64].addr : 0u;
+-            const uint32_t lr = c ? c->r[14] : 0u;
+-            std::fprintf(stderr, "wrtrace frame=%llu fn=%08x lr=%08x addr=%08x val=%08x\n",
+-                         (unsigned long long)g_wrtrace_frame, fn, lr, a, v);
+-            std::fflush(stderr);
++            page_hit = true;
+             break;
+         }
+     }
++    if (!page_hit) return;
++    if (g_wrtrace_exact) {
++        const uint64_t a_end = uint64_t(a) + size - 1u;
++        bool range_hit = false;
++        for (int i = 0; i < g_wrtrace_range_count; ++i) {
++            if (a_end >= g_wrtrace_ranges[i].begin && a <= g_wrtrace_ranges[i].end) {
++                range_hit = true;
++                break;
++            }
++        }
++        if (!range_hit) return;
++    }
++    if (g_wrtrace_changes && c) {
++        const uint8_t* rp = c->read_pages[page];
++        if (rp && (a & 0xFFFu) + size <= 0x1000u) {
++            uint32_t old_v = 0;
++            std::memcpy(&old_v, rp + (a & 0xFFFu), size);
++            const uint32_t mask = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8u)) - 1u);
++            if (old_v == (v & mask)) return;
++        }
++    }
++    const uint32_t fn = g_entry_pos ? g_entries[(g_entry_pos - 1) % 64].addr : 0u;
++    const uint32_t lr = c ? c->r[14] : 0u;
++    std::fprintf(stderr, "wrtrace frame=%llu fn=%08x lr=%08x addr=%08x val=%08x sz=%u\n",
++                 (unsigned long long)g_wrtrace_frame, fn, lr, a, v, size);
++    std::fflush(stderr);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------
+@@ -1584,15 +1633,15 @@ uint32_t ntr_read32_slow(NtrCpu* c, uint32_t a) { return core(c).bus_read32(a);
+ uint32_t ntr_read16_slow(NtrCpu* c, uint32_t a) { return core(c).bus_read16(a); }
+ uint32_t ntr_read8_slow(NtrCpu* c, uint32_t a) { return core(c).bus_read8(a); }
+ void ntr_write32_slow(NtrCpu* c, uint32_t a, uint32_t v) {
+-    maybe_wrtrace(c, a, v);
++    maybe_wrtrace(c, a, v, 4);
+     core(c).bus_write32(a, v);
+ }
+ void ntr_write16_slow(NtrCpu* c, uint32_t a, uint32_t v) {
+-    maybe_wrtrace(c, a, v);
++    maybe_wrtrace(c, a, v, 2);
+     core(c).bus_write16(a, v);
+ }
+ void ntr_write8_slow(NtrCpu* c, uint32_t a, uint32_t v) {
+-    maybe_wrtrace(c, a, v);
++    maybe_wrtrace(c, a, v, 1);
+     core(c).bus_write8(a, v);
+ }
+ 

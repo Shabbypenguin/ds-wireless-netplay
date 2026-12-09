@@ -105,6 +105,26 @@ static bool is_hash_masked(uint32_t addr) {
     return false;
 }
 
+static inline uint8_t read_guest_u8(const NtrCpu* c, uint32_t addr) {
+    const uint8_t* page = c->read_pages[addr >> 12];
+    return page ? page[addr & 0xFFFu] : 0u;
+}
+
+// Remote-player off-screen indicator entities (type 0x10):
+// - subtype 0x00 (fn_main_02063194): camera-following indicator manager (+50/+54 track local camera 0x0212C628+32/34).
+// - subtype 0x01 (fn_main_020630cc -> fn_main_02076858(0x10, 1, seat)): per-remote-player indicator (+11 < 4).
+// Dynamically allocated in the 0x80-byte entity pool (0x0212F870..0x02134870) on an AID-gated branch (0x0212C4E4).
+static bool is_per_console_indicator_slot(const NtrCpu* c, uint32_t addr) {
+    static constexpr uint32_t kEntityPoolBegin = 0x0212F870u;
+    static constexpr uint32_t kEntityPoolEnd = 0x02134870u;
+    static constexpr uint32_t kEntitySlotSize = 0x80u;
+    if (addr < kEntityPoolBegin || addr >= kEntityPoolEnd) return false;
+    const uint32_t slot_base = kEntityPoolBegin + ((addr - kEntityPoolBegin) / kEntitySlotSize) * kEntitySlotSize;
+    if (read_guest_u8(c, slot_base + 9u) != 0x10u) return false;
+    const uint8_t subtype = read_guest_u8(c, slot_base + 10u);
+    return subtype == 0x00u || (subtype == 0x01u && read_guest_u8(c, slot_base + 11u) < 4u);
+}
+
 struct StateHash {
     std::array<uint32_t, kHashRegions> regions{};
     std::vector<uint8_t> masked;
@@ -476,11 +496,9 @@ public:
 
     Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; }
 
-    // The delay a group made now gets: the two players furthest from the relay set the worst one-way trip
-    // (A -> relay -> B is about half of each one's round trip), plus 1 frame for jitter (a packet later than that
-    // holds the game for a moment, it does not break anything).
-    // Pairs reached directly use half their own round trip instead (each player reports its direct round trips,
-    // kPaths); the worst pair sets the delay.
+    // The delay a group gets: the worst peer-to-peer round trip (for relay paths, seat_ping(a) + seat_ping(b);
+    // for direct paths, direct_rtt(a, b)), converted to frames (ceil(rtt / 16.67 ms)) plus 1 frame for jitter,
+    // clamped 2..12. Lockstep needs a full round trip of input delay so neither peer stalls waiting for the other.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
         const int me = net.seat();
@@ -499,15 +517,15 @@ public:
             for (int b = a + 1; b < kMaxSeats; b++) {
                 if (!(net.seat_mask() & (1u << a)) || !(net.seat_mask() & (1u << b))) continue;
                 const int d = rtt(a, b);
-                int one_way;
-                if (d >= 0) one_way = d / 2;
-                else if (net.seat_ping(a) >= 0 && net.seat_ping(b) >= 0) one_way = (net.seat_ping(a) + net.seat_ping(b)) / 2;
+                int pair_rtt;
+                if (d >= 0) pair_rtt = d;
+                else if (net.seat_ping(a) >= 0 && net.seat_ping(b) >= 0) pair_rtt = net.seat_ping(a) + net.seat_ping(b);
                 else continue;
-                worst = std::max(worst, one_way);
+                worst = std::max(worst, pair_rtt);
             }
         if (worst < 0) {  // alone in the room: as if a player like this one joined
             if (me < 0 || net.seat_ping(me) < 0) return 4;
-            worst = net.seat_ping(me);
+            worst = net.seat_ping(me) * 2;
         }
         return std::clamp(int((worst * 60 + 999) / 1000) + 1, 2, 12);
     }
@@ -952,6 +970,11 @@ public:
                 ch.aid = a;
                 break;
             }
+        if (children.empty()) {
+            ds_delay = auto_delay();
+            log("admission delay=%d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
+                net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
+        }
         // The child's data counts from a step far enough ahead that no console has used that set yet.
         ch.from_step = (ds_running ? ds_step : 0) + uint32_t(ds_delay) + 30;
         ch.last_ms = now_ms();
@@ -1649,7 +1672,8 @@ public:
                 if (!page) continue;
                 const uint8_t* p = page + (a & 0xFFF);
                 for (int k = 0; k < 256; k++) {
-                    if (is_hash_masked(a + uint32_t(k))) {
+                    const uint32_t addr = a + uint32_t(k);
+                    if (is_hash_masked(addr) || is_per_console_indicator_slot(c, addr)) {
                         out.masked.push_back(p[k]);
                         continue;
                     }
