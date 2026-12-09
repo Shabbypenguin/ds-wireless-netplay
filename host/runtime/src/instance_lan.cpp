@@ -202,7 +202,7 @@ void InstanceLan::push(int slot, const uint8_t* f, int len) {
 #ifdef _WIN32
 
 namespace {
-const wchar_t* const kName = L"Local\\FFCCEOT-Recomp-lan-1";
+const wchar_t* const kName = L"Local\\FourSwordsRecomp-lan-1";
 }
 
 bool InstanceLan::open(int slot) {
@@ -211,7 +211,7 @@ bool InstanceLan::open(int slot) {
     if (!mapping_) return false;
     shared_ = static_cast<Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
     if (!shared_) return false;
-    mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\FFCCEOT-Recomp-lan-1-lock");
+    mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\FourSwordsRecomp-lan-1-lock");
     if (!mutex_) return false;
     slot_ = slot;
     ip_ = kNatIp + uint32_t(slot);
