@@ -13,7 +13,7 @@ echo   Then close the game normally. This window will finish on its own.
 echo.
 FourSwordsRecomp.exe 2> "%OUTFILE%"
 echo.
-echo   Done. Send this file to Morgan:
+echo   Done. Attach this file to a bug report or issue:
 echo     %CD%\%OUTFILE%
 echo.
 pause
