@@ -186,6 +186,8 @@ struct RemoteParent {
     bool open = false;
     bool alive = true;  // false once the group ended (a player left): its children leave too
     int delay = 2;
+    int menu_delay = 0;
+    bool has_menu_delay = false;
     int rollback_mode = -1;  // absent on hosts that infer rollback from the delay
     // [MODS] Host's effective mod hash (0 = vanilla).
     uint64_t mod_hash = 0;
@@ -243,10 +245,12 @@ public:
     std::map<int, uint32_t> warned_mod_child;
     struct Pred {
         uint16_t mask = 0;  // AIDs guessed in this set
+        int delay = 0;      // ds_delay in effect when this set was guessed
         std::array<std::array<uint8_t, kPayloadSize>, kMaxAids> p{};
     };
     std::map<uint32_t, Pred> preds;           // by set step (js)
     uint32_t rb_target = UINT32_MAX;          // earliest set whose guess turned out wrong
+    int rb_target_delay = 2;                 // ds_delay in effect when rb_target was set
     static constexpr uint32_t kRbWindow = 8;  // steps guessed ahead at most (then hold)
     bool rb_disabled = false;                 // turned off for this group (a replay did not match)
     // This PC cannot keep up with saving every frame and re-running after wrong guesses: rollback off for the rest of
@@ -336,6 +340,7 @@ public:
     // rollback).
     bool guess_set(uint32_t js, uint16_t missing, Pred& out) const {
         out.mask = missing;
+        out.delay = ds_delay;
         // This console in play too (its latest payload: this step's once made, else the one before).
         const int me = parent ? 0 : my_aid;
         auto mine = steps.find(ds_step);
@@ -386,6 +391,10 @@ public:
         std::deque<Callback> queue;
         uint32_t ds_step = 0;
         bool ds_step_known = false;
+        int ds_delay = 0;
+        int play_run = 0;
+        int pending_delay = 0;
+        bool in_play_phase = false;
     };
     void rb_save(Snap& s) const {
         s.frame = frame;
@@ -394,6 +403,10 @@ public:
         s.queue = queue;
         s.ds_step = ds_step;
         s.ds_step_known = ds_step_known;
+        s.ds_delay = ds_delay;
+        s.play_run = play_run;
+        s.pending_delay = pending_delay;
+        s.in_play_phase = in_play_phase;
     }
     void rb_load(const Snap& s) {
         frame = s.frame;
@@ -402,6 +415,10 @@ public:
         queue = s.queue;
         ds_step = s.ds_step;
         ds_step_known = s.ds_step_known;
+        ds_delay = s.ds_delay;
+        play_run = s.play_run;
+        pending_delay = s.pending_delay;
+        in_play_phase = s.in_play_phase;
     }
 
     // Desync check
@@ -482,6 +499,11 @@ public:
     bool ds_step_known = false;
     uint32_t ds_first_set = 0;   // the first set this console returns
     int ds_delay = 2;
+    int menu_delay = 4;        // RTT-derived delay used in menus/transitions (cannot be guessed)
+    int gameplay_delay = 2;    // delay while in play (gameplay can be guessed)
+    bool in_play_phase = false; // current phase derived from consumed host payload
+    int pending_delay = 0;     // delay to apply at the start of the next ds_step_call
+    int play_run = 0;          // consecutive consumed sets whose host payload is in play
     uint16_t ds_aids = 0xF;
     std::vector<RosterChange> roster;
     struct StepData {
@@ -835,6 +857,7 @@ public:
         w.u8(entry_open && !dead && children.size() < 3 ? 1 : 0);
         w.u8(dead ? 0 : 1);
         w.u8(uint8_t(ds_delay));
+        w.u8(uint8_t(menu_delay));
         const auto b = bss_desc(c);
         w.u16(uint16_t(b.size()));
         w.bytes(b.data(), b.size());
@@ -886,6 +909,13 @@ public:
         p.open = r.u8() != 0;
         p.alive = r.u8() != 0;
         p.delay = r.u8();
+        if (r.remaining() >= 1) {
+            p.menu_delay = r.u8();
+            p.has_menu_delay = true;
+        } else {
+            p.menu_delay = 0;
+            p.has_menu_delay = false;
+        }
         const uint16_t bl = r.u16();
         if (bl > 256) return;
         p.bss.resize(bl);
@@ -971,8 +1001,10 @@ public:
                 break;
             }
         if (children.empty()) {
-            ds_delay = auto_delay();
-            log("admission delay=%d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
+            menu_delay = auto_delay();
+            if (!in_play_phase) ds_delay = menu_delay;  // late join during gameplay keeps the gameplay delay
+            pending_delay = 0;
+            log("admission delay=%d (menu=%d, play=%d) (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, menu_delay, gameplay_delay, net.seat(),
                 net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
         }
         // The child's data counts from a step far enough ahead that no console has used that set yet.
@@ -1034,7 +1066,11 @@ public:
                 sd.p[aid] = pl;
                 note_real_payload(aid, pl);
                 if (int32_t(st + uint32_t(ds_delay)) < int32_t(ds_step)) {
-                    if (rb_mode()) rb_target = std::min(rb_target, st);
+                    if (rb_mode() && st < rb_target) {
+                        rb_target = st;
+                        auto dit = preds.find(st);
+                        rb_target_delay = (dit != preds.end() && dit->second.delay) ? dit->second.delay : ds_delay;
+                    }
                     else log("a payload for step %u changed after it was used (desync)\n", st);
                 }
                 continue;
@@ -1046,7 +1082,7 @@ public:
                 // A set that ran on a guess for this player: right, or roll back to it.
                 auto pit = preds.find(st);
                 if (pit != preds.end() && (pit->second.mask & (1u << aid))) {
-                    if (pit->second.p[aid] != pl) rb_target = std::min(rb_target, st);
+                    if (pit->second.p[aid] != pl && st < rb_target) { rb_target = st; rb_target_delay = pit->second.delay ? pit->second.delay : ds_delay; }
                     pit->second.mask = uint16_t(pit->second.mask & ~(1u << aid));
                     if (!pit->second.mask && rb_target != st) preds.erase(pit);
                 }
@@ -1407,6 +1443,9 @@ public:
         if (!connecting) return;
         RemoteParent* p = my_parent();
         if (!p) return;
+        if (!p->has_menu_delay) {
+            return;  // reject legacy hosts that do not advertise menu_delay
+        }
         target_session = p->session;
         for (const Child& ch : p->children)
             if (ch.mac == mac) {
@@ -1414,7 +1453,11 @@ public:
                     connected = true;
                     my_aid = ch.aid;
                     ds_first_set = ch.from_step;
+                    menu_delay = p->menu_delay;
                     ds_delay = p->delay;
+                    in_play_phase = false;
+                    pending_delay = 0;
+                    play_run = 0;
                     group_rollback = p->rollback_mode == 1;
                     roster = p->roster;
                     state = kStChild;
@@ -1913,6 +1956,17 @@ public:
             if (parent) ds_first_set = 0;
             ds_step_known = true;
         }
+        // F4: changing ds_delay re-reads up to |menu_delay-2| ring slots at the boundary, so a button tap
+        // exactly on an enter-play/leave-play frame can be lost or doubled in guest edge detection.
+        // Symmetric consoles stay in sync; only human-facing tap timing is affected.
+        if (pending_delay && (rb_target == UINT32_MAX || rb_disabled)) {
+            log("delay switch: %d -> %d (menu=%d, play=%d, phase=%s) at step %u\n", ds_delay, pending_delay, menu_delay, gameplay_delay,
+                in_play_phase ? "play" : "menu", ds_step);
+            ds_delay = pending_delay;
+            pending_delay = 0;
+        } else if (pending_delay) {
+            log("delay switch deferred (rollback in progress): pending=%d\n", pending_delay);
+        }
         const uint16_t aid = my_aid_now();
         StepData& mine = steps[ds_step];
         if ((mine.present & (1u << aid)) && rb_mode()) {
@@ -1943,6 +1997,7 @@ public:
         }
         const int32_t j = int32_t(ds_step) - ds_delay;
         if (j < int32_t(ds_first_set)) {  // filling the pipeline: as the hardware, a set with nobody's data
+            if (ds_delay != menu_delay && !pending_delay) pending_delay = menu_delay;
             wr16(c, set, uint16_t(1u << aid));
             wr16(c, set + 2, 0);
             ds_step++;
@@ -1970,6 +2025,20 @@ public:
                 if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && js % 100 >= 60 && js % 100 < 70)
                     log("guess set %u missing %x (have %x need %x) at step %u\n", js, missing, have, need, ds_step);
                 write_set(c, set, need, sd);
+                if (sd.present & 1u) {
+                    const bool host_ip = in_play(sd.p[0]);
+                    if (host_ip) play_run++; else play_run = 0;
+                    in_play_phase = host_ip;
+                    const int desired = host_ip ? gameplay_delay : menu_delay;
+                    bool allow_switch = false;
+                    if (!host_ip) allow_switch = true;
+                    else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;
+                    if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
+                        pending_delay = desired;
+                        log("phase boundary (consumed/guessed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
+                            host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
+                    }
+                }
                 ds_step++;
                 send_steps();
                 return 0;
@@ -2002,6 +2071,20 @@ public:
         // at its place among aidBitmap's bits (WM_GetSharedDataAddress).
         const StepData& sd = steps[js];
         write_set(c, set, need, sd);
+        if (sd.present & 1u) {
+            const bool host_ip = in_play(sd.p[0]);
+            if (host_ip) play_run++; else play_run = 0;
+            in_play_phase = host_ip;
+            const int desired = host_ip ? gameplay_delay : menu_delay;
+            bool allow_switch = false;
+            if (!host_ip) allow_switch = true;  // leaving play: switch immediately (longer delay, no pipeline issue)
+            else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;  // pipeline drained
+            if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
+                pending_delay = desired;
+                log("phase boundary (consumed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
+                    host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
+            }
+        }
         static FILE* trace = [] {
             const char* t = std::getenv("FSR_NET_SETS");
             return t ? std::fopen(t, "w") : nullptr;
@@ -2264,7 +2347,7 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     }
     // A guess turned out wrong: back to the state before the step that used it, and run forward again.
     if (s.rb_target != UINT32_MAX) {
-        const uint32_t k = s.rb_target + uint32_t(s.ds_delay);
+        const uint32_t k = s.rb_target + uint32_t(s.rb_target_delay);
         RbSlot& back = g_ring[k % g_ring.size()];
         if (back.used && back.step == k && k < next) {
             s.preds.erase(s.preds.lower_bound(s.rb_target), s.preds.end());
@@ -2276,7 +2359,7 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
             g_rerun = true;
             s.rb_rollbacks++;
             s.rb_frames_rerun += next - k;
-            log("rollback: back to step %u (set %u was guessed wrong), %u frames to run again\n", k, k - uint32_t(s.ds_delay),
+            log("rollback: back to step %u (set %u was guessed wrong), %u frames to run again\n", k, k - uint32_t(s.rb_target_delay),
                 next - k);
             g_rt->load_state(*back.st);  // continues in the save_state() below, in the frame `back` was saved in
         }
@@ -2441,7 +2524,11 @@ bool on_ds_start(NtrCpu* c) {
     s.ds_step_known = false;
     s.ds_aids = uint16_t(aids);
     if (s.parent) {
-        s.ds_delay = s.auto_delay();  // children take the parent's (in its announcements)
+        s.menu_delay = s.auto_delay();  // children take the parent's (in its announcements)
+        s.ds_delay = s.menu_delay;
+        s.in_play_phase = false;
+        s.pending_delay = 0;
+        s.play_run = 0;
         if (s.roster.empty()) s.roster.push_back({0, 1});
     }
     log("DataSharing start (aids %x, %u bytes), %s, delay %d\n", aids, len, s.parent ? "parent" : "child", s.ds_delay);
