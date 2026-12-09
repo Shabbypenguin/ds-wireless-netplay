@@ -4,6 +4,16 @@
 gameplay, through a relay, and reports pass or fail. It exists because netplay bugs
 (joins, desyncs, stalls) do not show up in unit tests.
 
+## Relay and client versions must match
+
+- **Same version required:** the relay and every client must be the same build /
+  protocol version. A protocol mismatch is refused, not downgraded.
+- **Redeploy the relay on every bump:** the relay must be redeployed whenever the
+  protocol is bumped. The current value is **5**.
+- **The symptom is silent:** the game appears to start but never joins a room, with
+  no error message. If joining fails with no explanation, check versions first.
+- **Check the version:** `kProtocol` in `kq9e/netplay/protocol.hpp`.
+
 ## What it needs
 
 - A built tree: `build\release\kq9e\kq9e-headless.exe` and `fsr-relay.exe`.
