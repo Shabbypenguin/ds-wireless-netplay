@@ -199,7 +199,7 @@ uint16_t LocalWireless::recv_replies(uint8_t* data, uint64_t timestamp, uint16_t
 #ifdef _WIN32
 
 namespace {
-const wchar_t* const kName = L"Local\\FFCCEOT-Recomp-wireless-1";
+const wchar_t* const kName = L"Local\\FourSwordsRecomp-wireless-1";
 
 bool process_alive(uint32_t pid) {
     HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
