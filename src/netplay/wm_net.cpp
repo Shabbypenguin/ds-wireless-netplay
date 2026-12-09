@@ -150,14 +150,6 @@ void wr32(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr32(c, a, v); }
 void wr16(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr16(c, a, v); }
 void wr8(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr8(c, a, v); }
 
-static bool net_log_enabled() {
-    const char* v = std::getenv("FSR_NET_LOG");
-    if (!v) return true;  // unset: on by default
-    std::string s(v);
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
-    return !(s == "0" || s == "false" || s == "off" || s == "no");
-}
-
 static std::string format_net_log(const char* fmt, va_list ap) {
     va_list ap2;
     va_copy(ap2, ap);
@@ -181,29 +173,34 @@ void log(const char* fmt, ...) {
     if (!on) return;
     va_list ap;
     va_start(ap, fmt);
-    va_list apc;
-    va_copy(apc, ap);
-    std::string sink_text = format_net_log(fmt, apc);
-    va_end(apc);
     std::fprintf(stderr, "net: ");
     std::vfprintf(stderr, fmt, ap);
     va_end(ap);
-    if (g_net_log_sink) g_net_log_sink(sink_text);
+    if (g_net_log_sink) {
+        try {
+            va_list apc;
+            va_start(apc, fmt);
+            std::string sink_text = format_net_log(fmt, apc);
+            va_end(apc);
+            g_net_log_sink(sink_text);
+        } catch (...) {
+            // never let a sink failure propagate into the frame hook
+        }
+    }
 }
 
-void log_always(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-void log_always(const char* fmt, ...) {
+void log_stderr(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void log_stderr(const char* fmt, ...) {
+    static const bool on = net_log_enabled();
+    if (!on) return;
     va_list ap;
     va_start(ap, fmt);
-    va_list apc;
-    va_copy(apc, ap);
-    std::string sink_text = format_net_log(fmt, apc);
-    va_end(apc);
     std::fprintf(stderr, "net: ");
     std::vfprintf(stderr, fmt, ap);
     va_end(ap);
-    if (g_net_log_sink) g_net_log_sink(sink_text);
 }
+
+// log_always is defined at fsr::net scope (see below) so net_client can call it.
 
 // A callback for the ARM9: the words to write into the callback buffer (index, value) and status block changes.
 struct Callback {
@@ -1337,7 +1334,7 @@ public:
         for (char& ch : text)
             if (uint8_t(ch) < 0x20) ch = ' ';
         add_chat(seat_name(seat), text, false);
-        log("chat from %s: %s\n", seat_name(seat).c_str(), text.c_str());
+        log_stderr("chat from %s: %s\n", seat_name(seat).c_str(), text.c_str());
     }
 
     void send_chat(const std::string& text) {
@@ -1915,9 +1912,9 @@ public:
             if (strikes >= 3 && !desync_warned) {
                 desync_warned = true;
                 event = "The game has gone out of sync with " + seat_name(seat) +
-                        " (what each of you sees may differ). Please send log.txt from both players to the developer.";
-                log_always("DESYNC with %s at step %u (%d of %d regions differ:%s)\n", seat_name(seat).c_str(),
-                             it->first, diff, kHashRegions, which.c_str());
+                        " (what each of you sees may differ). Please send every log-*.txt in the program folder from both players to the developer.";
+                log_always("DESYNC this_seat=%d peer=%s step=%u regions=%d/%d%s masked_bytes=%d ds_delay=%d rollback=%s\n", net.seat(), seat_name(seat).c_str(),
+                             it->first, diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
             }
             // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
             if (diff) {
@@ -2241,6 +2238,31 @@ Service& svc() {
 NetClient& client() { return svc().net; }
 void set_net_log_sink(std::function<void(const std::string&)> sink) { g_net_log_sink = std::move(sink); }
 void clear_net_log_sink() { g_net_log_sink = nullptr; }
+bool net_log_enabled() {
+    const char* v = std::getenv("FSR_NET_LOG");
+    if (!v) return true;
+    std::string s(v);
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return !(s == "0" || s == "false" || s == "off" || s == "no");
+}
+void log_always(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::fprintf(stderr, "net: ");
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    if (g_net_log_sink) {
+        try {
+            va_list apc;
+            va_start(apc, fmt);
+            std::string sink_text = format_net_log(fmt, apc);
+            va_end(apc);
+            g_net_log_sink(sink_text);
+        } catch (...) {
+            // never let a sink failure propagate into the frame hook
+        }
+    }
+}
 const std::string& player_name() { return svc().name; }
 void set_player_name(const std::string& name) { svc().name = name.empty() ? "Player" : name.substr(0, kNameLen); }
 bool online() { return svc().net.joined() || svc().net.reconnecting(); }
@@ -2493,7 +2515,7 @@ void init_from_env() {
         if (s2 != std::string::npos) name = rest.substr(s2 + 1);
     }
     set_player_name(name);
-    if (!svc().net.open(host, port)) std::fprintf(stderr, "net: %s\n", svc().net.error().c_str());
+    if (!svc().net.open(host, port)) log_always("%s\n", svc().net.error().c_str());
     const char* pw = std::getenv("KQ9E_NET_PASS");
     svc().net.join(room, player_name(), pw ? pw : "", true);
 }
