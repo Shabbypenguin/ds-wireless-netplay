@@ -545,7 +545,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                      : why == kTooMany       ? "Too many rooms or players from your connection."
                                              : "The relay runs a different version of Four Swords Recomp.";
             if (state_ == RoomState::Joining || (why == kKicked && state_ == RoomState::Joined)) {
-                std::fprintf(stderr, "net: refused by relay (%u): %s\n", why, error_.c_str());
+                fsr::net::log_always("refused by relay (%u): %s\n", why, error_.c_str());
                 state_ = RoomState::Refused;
                 was_joined_ = false;
                 mask_ = 0;
@@ -562,10 +562,10 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
             }
             if (r.bad || !joined()) continue;
             room_key_ = key;
-            if (static const bool dbg = [](){ const char* v = std::getenv("FSR_NET_LOG"); if (!v) return true; std::string s(v); for (char& c : s) c = (char)std::tolower((unsigned char)c); return !(s == "0" || s == "false" || s == "off" || s == "no"); }(); dbg)  // testing: who learns whose address
+            if (static const bool dbg = fsr::net::net_log_enabled(); dbg)  // testing: who learns whose address
                 for (int i = 0; i < kMaxSeats; i++)
                     if (i != seat_ && pub[size_t(i)].valid() && !(peers_[size_t(i)].pub == pub[size_t(i)]))
-                        std::fprintf(stderr, "net: the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
+                        fsr::net::log_always("the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
             if (direct_off()) continue;  // not wanted: addresses are not kept (the relay sends none then anyway)
             for (int i = 0; i < kMaxSeats; i++) {
                 Peer& p = peers_[size_t(i)];

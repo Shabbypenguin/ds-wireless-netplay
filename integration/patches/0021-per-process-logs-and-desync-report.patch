@@ -1,0 +1,40 @@
+From f3a123e2063e7567f030ee76859d26f6c7705d90 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:49:51 -0500
+Subject: [PATCH] fix: per-process log files, route refusals, chat stays
+ stderr-only, enrich desync report
+
+---
+ kq9e/app.cpp | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index a772715..16a58a1 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -1402,12 +1402,20 @@ int main(int argc, char** argv) {
+     App app;
+     app.base = base;
+     app.settings_path = app_paths_.settings;
+-    app.log_file.open(base / "log.txt", std::ios::trunc);
++#ifdef _WIN32
++    const unsigned long log_pid = GetCurrentProcessId();
++#else
++    const long log_pid = (long)getpid();
++#endif
++    app.log_file.open(base / ("log-" + std::to_string(log_pid) + ".txt"), std::ios::trunc);
+     app.log("Four Swords Recomp started");
+-    fsr::net::set_net_log_sink([&app](const std::string& line) {
+-        if (!app.log_file.is_open()) return;
+-        app.log_file << "[" << std::fixed << std::setprecision(1) << SDL_GetTicks() / 1000.0 << "s] " << line << "\n";
+-        app.log_file.flush();
++    fsr::net::set_net_log_sink([&app](const std::string& line) noexcept {
++        try {
++            if (!app.log_file.is_open()) return;
++            app.log_file << "[" << std::fixed << std::setprecision(1) << SDL_GetTicks() / 1000.0 << "s] " << line << "\n";
++            app.log_file.flush();
++        } catch (...) {
++        }
+     });
+     app.save_path = app_paths_.save;
+     app.backup_dir = base / "saves" / "backups";

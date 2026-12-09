@@ -51,6 +51,12 @@ void net_note_outer_hold_us(uint64_t us);
 void set_net_log_sink(std::function<void(const std::string&)> sink);
 void clear_net_log_sink();
 
+// Netplay diagnostic logging. `log_always` emits even when FSR_NET_LOG is off (refusals, desyncs,
+// state establishment) to stderr and the installed sink; `net_log_enabled()` is the single parse of
+// FSR_NET_LOG shared by every call site.
+void log_always(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+bool net_log_enabled();
+
 // [MODS] Mod compatibility verification across netplay rooms and groups.
 void set_mod_info(uint64_t hash, const std::string& summary);
 uint64_t local_mod_hash();
