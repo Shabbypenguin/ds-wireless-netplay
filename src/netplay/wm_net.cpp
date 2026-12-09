@@ -496,11 +496,9 @@ public:
 
     Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; }
 
-    // The delay a group made now gets: the two players furthest from the relay set the worst one-way trip
-    // (A -> relay -> B is about half of each one's round trip), plus 1 frame for jitter (a packet later than that
-    // holds the game for a moment, it does not break anything).
-    // Pairs reached directly use half their own round trip instead (each player reports its direct round trips,
-    // kPaths); the worst pair sets the delay.
+    // The delay a group gets: the worst peer-to-peer round trip (for relay paths, seat_ping(a) + seat_ping(b);
+    // for direct paths, direct_rtt(a, b)), converted to frames (ceil(rtt / 16.67 ms)) plus 1 frame for jitter,
+    // clamped 2..12. Lockstep needs a full round trip of input delay so neither peer stalls waiting for the other.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
         const int me = net.seat();
@@ -519,15 +517,15 @@ public:
             for (int b = a + 1; b < kMaxSeats; b++) {
                 if (!(net.seat_mask() & (1u << a)) || !(net.seat_mask() & (1u << b))) continue;
                 const int d = rtt(a, b);
-                int one_way;
-                if (d >= 0) one_way = d / 2;
-                else if (net.seat_ping(a) >= 0 && net.seat_ping(b) >= 0) one_way = (net.seat_ping(a) + net.seat_ping(b)) / 2;
+                int pair_rtt;
+                if (d >= 0) pair_rtt = d;
+                else if (net.seat_ping(a) >= 0 && net.seat_ping(b) >= 0) pair_rtt = net.seat_ping(a) + net.seat_ping(b);
                 else continue;
-                worst = std::max(worst, one_way);
+                worst = std::max(worst, pair_rtt);
             }
         if (worst < 0) {  // alone in the room: as if a player like this one joined
             if (me < 0 || net.seat_ping(me) < 0) return 4;
-            worst = net.seat_ping(me);
+            worst = net.seat_ping(me) * 2;
         }
         return std::clamp(int((worst * 60 + 999) / 1000) + 1, 2, 12);
     }
@@ -972,6 +970,11 @@ public:
                 ch.aid = a;
                 break;
             }
+        if (children.empty()) {
+            ds_delay = auto_delay();
+            log("admission delay=%d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
+                net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
+        }
         // The child's data counts from a step far enough ahead that no console has used that set yet.
         ch.from_step = (ds_running ? ds_step : 0) + uint32_t(ds_delay) + 30;
         ch.last_ms = now_ms();
