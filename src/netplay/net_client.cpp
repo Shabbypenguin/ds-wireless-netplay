@@ -1,4 +1,5 @@
 #include "net_client.hpp"
+#include "wm_net.hpp"
 
 #include <algorithm>
 #include <cctype>
