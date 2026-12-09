@@ -1,0 +1,89 @@
+From e58f764b0ad61928a1152f94ba79f07fc706374c Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:20:56 -0500
+Subject: [PATCH] test(headless): optional 60 fps frame pacing (--fps /
+ KQ9E_HEADLESS_FPS, default off)
+
+---
+ kq9e/headless.cpp | 35 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index da8c368..9665b57 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -73,6 +73,10 @@ std::map<uint64_t, Step> load_script(const std::string& path) {
+ class HeadlessHost final : public ntr::Host {
+ public:
+     uint64_t frames = 600, shot_every = 0, frame = 0;
++    double target_fps = 0.0;  // 0 = uncapped (default); >0 = pace each frame to 1/target_fps s
++    std::chrono::steady_clock::time_point frame_start_tp{};
++    std::chrono::steady_clock::time_point pace_next{};
++    bool pace_init = false;
+     std::string out = ".";
+     std::map<uint64_t, Step> script;
+     std::string save_path;
+@@ -166,7 +170,8 @@ public:
+             std::fprintf(hf, "%llu %016llx\n", (unsigned long long)frame, (unsigned long long)h);
+             std::fflush(hf);
+         }
+-        if (frame % 300 == 0) std::fprintf(stderr, "frame %llu (%.2f ms emulation)\n", (unsigned long long)frame, f.emu_ms);
++        if (frame % 300 == 0 && target_fps <= 0.0)
++            std::fprintf(stderr, "frame %llu (%.2f ms emulation)\n", (unsigned long long)frame, f.emu_ms);
+         // Online: held between frames while a player's data is missing, as the app does.
+         // Testing: FSR_NET_GIVEUP_MS=n presses "Return to lobby" after holding n ms for an away player.
+         static const long giveup = std::getenv("FSR_NET_GIVEUP_MS") ? std::atol(std::getenv("FSR_NET_GIVEUP_MS")) : -1;
+@@ -198,6 +203,29 @@ public:
+         if (rt) fsr::net::rollback_point(live, frame);
+         if (frame % 600 == 0 && fsr::net::rollback_active())
+             std::fprintf(stderr, "rollback: %s\n", fsr::net::rollback_stats().c_str());
++        if (target_fps > 0.0 && !fsr::net::rollback_rerunning()) {
++            const auto now = std::chrono::steady_clock::now();
++            const double busy_ms =
++                pace_init ? std::chrono::duration<double, std::milli>(now - frame_start_tp).count() : f.emu_ms;
++            const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                std::chrono::duration<double>(1.0 / target_fps));
++            if (!pace_init) {
++                pace_next = now + period;
++                pace_init = true;
++            } else {
++                pace_next += period;
++                if (now > pace_next + period) pace_next = now;
++            }
++            const auto margin = std::chrono::microseconds(1500);
++            if (pace_next > now + margin) std::this_thread::sleep_until(pace_next - margin);
++            while (std::chrono::steady_clock::now() < pace_next) {}
++            const auto after = std::chrono::steady_clock::now();
++            const double wall_ms = std::chrono::duration<double, std::milli>(after - frame_start_tp).count();
++            frame_start_tp = after;
++            if (frame % 300 == 0)
++                std::fprintf(stderr, "frame %llu (%.2f ms emulation, %.2f ms busy, %.2f ms wall)\n",
++                             (unsigned long long)frame, f.emu_ms, busy_ms, wall_ms);
++        }
+         return frame < frames;
+     }
+     std::vector<int16_t> audio;
+@@ -248,11 +276,15 @@ int main(int argc, char** argv) {
+     options.video.renderer = (std::getenv("NTR_RENDERER") && std::string(std::getenv("NTR_RENDERER")) == "melonds")
+                                  ? ntr::Renderer::Software
+                                  : ntr::Renderer::Native2D;
++    if (const char* fps_env = std::getenv("KQ9E_HEADLESS_FPS"); fps_env && fps_env[0]) {
++        host.target_fps = std::atof(fps_env);
++    }
+     for (int i = 1; i < argc; i++) {
+         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+         if (!std::strcmp(argv[i], "--rom")) rom_path = next();
+         else if (!std::strcmp(argv[i], "--module")) module_path = next();
+         else if (!std::strcmp(argv[i], "--frames")) host.frames = std::strtoull(next(), nullptr, 10);
++        else if (!std::strcmp(argv[i], "--fps")) host.target_fps = std::atof(next());
+         else if (!std::strcmp(argv[i], "--shot-every")) host.shot_every = std::strtoull(next(), nullptr, 10);
+         else if (!std::strcmp(argv[i], "--out")) host.out = next();
+         else if (!std::strcmp(argv[i], "--script")) script_path = next();
+@@ -312,6 +344,7 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     std::fprintf(stderr, "game module: %zu functions\n", code.function_count);
++    if (host.target_fps > 0.0) std::fprintf(stderr, "headless: pacing at %.2f fps\n", host.target_fps);
+     auto rt = ntr::Runtime::create(std::move(rom), code, host, std::move(options));
+     host.rt = rt.get();
+     fsr::net::rollback_attach(rt.get());
