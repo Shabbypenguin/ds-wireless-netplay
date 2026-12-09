@@ -50,7 +50,8 @@ All `net:` diagnostics require `FSR_NET_LOG=1` (they log to `stderr`). `wrtrace`
 - `net: rbdbgfirst step <S> seat <seat> regions <r0 r1 ...>`  
   First step where any region differed (logged once per session).
 - `net: rbdbgblk step <S> region <R> addr 0x<addr> : <32 hex chars>`  
-  First 16 bytes (little-endian byte order) of the 256-byte block at `0x<addr>` in differing region `<R>` at step `<S>`. If more than 64 blocks differ, followed by `net: rbdbgblk step <S> truncated <N>`.
+  First 16 bytes (little-endian byte order) of the 256-byte block at `0x<addr>` in differing region `<R>` at step `<S>`. If more than 64 blocks differ, followed by `net: rbdbgblk step <S> truncated <N>`.  
+  **Trap (`wm_net.cpp:1830-1841`):** hashes are settled and compared >= `kHashSettle` (30) steps *after* step `<S>`, and `rbdbgblk` reads **live RAM** (`rbdbg_cpu->read_pages`) at `compare_hashes` time while labeling it with the earlier step `<S>`. As a result, `rbdbgblk` shows downstream state >= 30 steps later and cannot reliably identify the first differing byte at step `<S>`.
 - `net: rbdbgin step <S> seat <seat> : <112 hex chars>` (or `net: rbdbgin step <S> missing`)  
   The 56-byte `StepData` input payload used for `<seat>` at step `<S>`.
 - `net: swaplog step <S> slot0 <8hex> slot1 <8hex> ent0 <8hex> ent1 <8hex>`  
