@@ -102,6 +102,8 @@ struct Writer {
     void u8(uint8_t v) { b.push_back(v); }
     void u16(uint16_t v) { u8(uint8_t(v)); u8(uint8_t(v >> 8)); }
     void u32(uint32_t v) { u16(uint16_t(v)); u16(uint16_t(v >> 16)); }
+    // [MODS] 64-bit integer helper for mod compatibility hash.
+    void u64(uint64_t v) { u32(uint32_t(v)); u32(uint32_t(v >> 32)); }
     void bytes(const void* p, size_t n) { b.insert(b.end(), (const uint8_t*)p, (const uint8_t*)p + n); }
     void endpoint(const Endpoint& e) {
         bytes(e.ip, 16);
@@ -123,6 +125,9 @@ struct Reader {
     uint8_t u8() { return has(1) ? p[i++] : 0; }
     uint16_t u16() { uint16_t v = u8(); return uint16_t(v | (u8() << 8)); }
     uint32_t u32() { uint32_t v = u16(); return v | (uint32_t(u16()) << 16); }
+    // [MODS] Remaining byte count and 64-bit reader for backward-compatible mod hashes.
+    size_t remaining() const { return i <= n ? n - i : 0; }
+    uint64_t u64() { uint64_t lo = u32(); return lo | (uint64_t(u32()) << 32); }
     void bytes(void* out, size_t k) {
         if (has(k)) { std::memcpy(out, p + i, k); i += k; } else std::memset(out, 0, k);
     }

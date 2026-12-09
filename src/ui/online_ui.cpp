@@ -285,6 +285,14 @@ void OnlineWindow::draw_room() {
         if (net::group_active()) want_leave_ = true;
         else c.leave();
     }
+    // [MODS] Show active mod status and warn immediately if any peer in the room has mismatched mods.
+    ImGui::TextDisabled("Mods: %s", net::local_mod_summary().c_str());
+    if (net::any_mod_mismatch()) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
+                           "Mod mismatch: players whose mods differ cannot join the same group.");
+        ImGui::PopTextWrapPos();
+    }
     const bool i_host = c.seat() == c.host_seat();
     if (ImGui::BeginTable("seats", i_host ? 5 : 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 1.5f);
@@ -303,6 +311,8 @@ void OnlineWindow::draw_room() {
             std::string n = c.seat_name(s).empty() ? "Player" : c.seat_name(s);
             if (s == c.seat()) n += " (you)";
             if (s == c.host_seat()) n += " - room host";
+            // [MODS] Flag peers with mismatched mod hashes right in the room roster.
+            if (s != c.seat() && net::peer_mod_known(s) && !net::peer_mod_match(s)) n += " [mod mismatch]";
             ImGui::TextUnformatted(n.c_str());
             ImGui::TableNextColumn();
             if (c.seat_away(s) > 0) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "away");
