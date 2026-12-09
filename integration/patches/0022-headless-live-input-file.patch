@@ -1,0 +1,205 @@
+From 9d91a1eb1e99f0916b3cf52a647b93345484bd4a Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:08:44 -0500
+Subject: [PATCH] feat: --input-file live input for kq9e-headless and
+ netplay-live.ps1 launcher
+
+---
+ kq9e/headless.cpp | 111 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 104 insertions(+), 7 deletions(-)
+
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index 9665b57..5b358c2 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -6,6 +6,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cctype>
+ #include <filesystem>
+ #include <fstream>
+ #include <map>
+@@ -33,17 +34,24 @@ struct Step {
+     int tx = 0, ty = 0;
+ };
+ 
+-uint32_t key_bit(const std::string& n) {
++// Returns true and sets `out` on a known button name; false on unknown (caller decides fatality).
++bool key_bit(const std::string& n, uint32_t& out) {
+     static const std::map<std::string, uint32_t> keys = {
+         {"A", ntr::KeyA},         {"B", ntr::KeyB},       {"SELECT", ntr::KeySelect}, {"START", ntr::KeyStart},
+         {"RIGHT", ntr::KeyRight}, {"LEFT", ntr::KeyLeft}, {"UP", ntr::KeyUp},         {"DOWN", ntr::KeyDown},
+         {"R", ntr::KeyR},         {"L", ntr::KeyL},       {"X", ntr::KeyX},           {"Y", ntr::KeyY}};
+     auto it = keys.find(n);
+-    if (it == keys.end()) {
++    if (it == keys.end()) return false;
++    out = it->second;
++    return true;
++}
++uint32_t key_bit_or_exit(const std::string& n) {
++    uint32_t v = 0;
++    if (!key_bit(n, v)) {
+         std::fprintf(stderr, "unknown button %s\n", n.c_str());
+         std::exit(2);
+     }
+-    return it->second;
++    return v;
+ }
+ 
+ std::map<uint64_t, Step> load_script(const std::string& path) {
+@@ -63,13 +71,49 @@ std::map<uint64_t, Step> load_script(const std::string& path) {
+         while (std::getline(t, tok, '+')) {
+             if (tok == "-" || tok.empty()) continue;
+             if (tok.rfind("TOUCH:", 0) == 0) st.touch = std::sscanf(tok.c_str() + 6, "%d,%d", &st.tx, &st.ty) == 2;
+-            else st.keys |= key_bit(tok);
++            else st.keys |= key_bit_or_exit(tok);
+         }
+         steps[f] = st;
+     }
+     return steps;
+ }
+ 
++// Parse one live input file's contents into a Step. Tokens are button names (same set as load_script),
++// separated by spaces, commas or newlines; "-" (or an empty file) means no buttons held. TOUCH:x,y is kept
++// intact even though it contains a comma. Returns false on a parse error (unknown button / bad TOUCH).
++bool parse_input_text(const std::string& content, Step& out) {
++    out = Step{};
++    // Tokenise: commas split tokens unless we are inside a TOUCH: value.
++    std::vector<std::string> toks;
++    std::string cur;
++    for (char c : content) {
++        if (std::isspace((unsigned char)c)) {
++            if (!cur.empty()) { toks.push_back(cur); cur.clear(); }
++        } else if (c == ',') {
++            if (cur.rfind("TOUCH:", 0) == 0) cur += c;
++            else { if (!cur.empty()) { toks.push_back(cur); cur.clear(); } }
++        } else {
++            cur += c;
++        }
++    }
++    if (!cur.empty()) toks.push_back(cur);
++    for (const std::string& tok : toks) {
++        if (tok == "-" || tok.empty()) continue;
++        if (tok.rfind("TOUCH:", 0) == 0) {
++            int x = 0, y = 0;
++            if (std::sscanf(tok.c_str() + 6, "%d,%d", &x, &y) != 2) return false;
++            out.touch = true; out.tx = x; out.ty = y;
++        } else {
++            uint32_t b = 0;
++            if (!key_bit(tok, b)) return false;
++            out.keys |= b;
++        }
++    }
++    // If no TOUCH token appeared, ensure touch=false (already default); if a TOUCH appeared, touch stays true.
++    // A lone "-" already handled above.
++    return true;
++}
++
+ class HeadlessHost final : public ntr::Host {
+ public:
+     uint64_t frames = 600, shot_every = 0, frame = 0;
+@@ -80,6 +124,12 @@ public:
+     std::string out = ".";
+     std::map<uint64_t, Step> script;
+     std::string save_path;
++    // Live input (--input-file): re-read each frame when the file changes.
++    std::string input_file;
++    Step input_state{};
++    bool input_have_state = false;
++    std::filesystem::file_time_type input_mtime{};
++    std::uintmax_t input_size = 0;
+     ntr::Runtime* rt = nullptr;
+ 
+     // Rollback test (NTR_STATE_TEST=N,M[,R]): save the machine at frame N, record M frames of state hashes, load,
+@@ -145,10 +195,52 @@ public:
+ 
+     fsr::net::RbInput live;  // the script's input now (rollback records it per frame)
+ 
++    void refresh_input() {
++        if (input_file.empty()) return;
++        std::error_code ec;
++        const auto sz = std::filesystem::file_size(input_file, ec);
++        if (ec) return;  // missing: keep previous state
++        const auto mt = std::filesystem::last_write_time(input_file, ec);
++        if (ec) return;
++        if (input_have_state && sz == input_size && mt == input_mtime) return;  // unchanged
++        std::ifstream in(input_file);
++        std::ostringstream ss;
++        ss << in.rdbuf();
++        Step parsed;
++        if (parse_input_text(ss.str(), parsed)) {
++            input_state = parsed;
++            input_have_state = true;
++            std::fprintf(stderr, "live input: re-read at frame %llu\n", (unsigned long long)frame);
++        } else {
++            std::fprintf(stderr, "live input: parse error in %s, keeping previous state\n", input_file.c_str());
++        }
++        input_size = sz;
++        input_mtime = mt;
++    }
++
+     bool on_frame(const ntr::Frame& f) override {
+         ++frame;
+         live.pressed = 0;
+-        if (auto it = script.find(frame); it != script.end() && rt) {
++        live.held = 0;
++        live.tx = -1;
++        live.ty = -1;
++        if (!input_file.empty()) {
++            refresh_input();
++            if (input_have_state && rt) {
++                live.held = input_state.keys;
++                live.pressed = input_state.keys;
++                live.tx = input_state.touch ? input_state.tx : -1;
++                live.ty = input_state.ty;
++                if (!fsr::net::rollback_rerunning()) {  // (re-running: the recorded input instead, see rollback_point)
++                    rt->set_buttons(input_state.keys, input_state.keys);
++                    if (input_state.touch) rt->touch(input_state.tx, input_state.ty);
++                    else rt->release_touch();
++                }
++            } else if (rt && !fsr::net::rollback_rerunning()) {
++                rt->set_buttons(0, 0);
++                rt->release_touch();
++            }
++        } else if (auto it = script.find(frame); it != script.end() && rt) {
+             live.held = it->second.keys;
+             live.pressed = it->second.keys;
+             live.tx = it->second.touch ? it->second.tx : -1;
+@@ -268,7 +360,7 @@ public:
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+-    std::string rom_path, module_path, script_path, wav_path, mods_dir;
++    std::string rom_path, module_path, script_path, input_file_path, wav_path, mods_dir;
+     HeadlessHost host;
+     ntr::RuntimeOptions options;
+     options.ds_wifi_timer = std::getenv("NTR_DS_WIFI_TIMER") != nullptr;  // as the app (off); on for comparisons
+@@ -288,6 +380,7 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--shot-every")) host.shot_every = std::strtoull(next(), nullptr, 10);
+         else if (!std::strcmp(argv[i], "--out")) host.out = next();
+         else if (!std::strcmp(argv[i], "--script")) script_path = next();
++        else if (!std::strcmp(argv[i], "--input-file")) input_file_path = next();
+         else if (!std::strcmp(argv[i], "--save")) host.save_path = next();
+         // [MODS] Optional --mods-dir / --mods path for headless mod verification.
+         else if (!std::strcmp(argv[i], "--mods-dir") || !std::strcmp(argv[i], "--mods")) mods_dir = next();
+@@ -302,7 +395,7 @@ int main(int argc, char** argv) {
+         }
+     }
+     if (rom_path.empty() || module_path.empty()) {
+-        std::fprintf(stderr, "usage: kq9e-headless --rom game.nds --module libkq9e_game.so [--frames N] [--shot-every K] [--out DIR] [--script FILE]\n");
++        std::fprintf(stderr, "usage: kq9e-headless --rom game.nds --module libkq9e_game.so [--frames N] [--shot-every K] [--out DIR] [--script FILE] [--input-file PATH]\n");
+         return 2;
+     }
+     std::ifstream f(rom_path, std::ios::binary);
+@@ -324,6 +417,10 @@ int main(int argc, char** argv) {
+         fsr::net::set_mod_info(mod_set.hash, mod_set.summary);
+     }
+     if (!script_path.empty()) host.script = load_script(script_path);
++    if (!input_file_path.empty()) {
++        host.input_file = input_file_path;
++        std::fprintf(stderr, "headless: live input active from %s\n", input_file_path.c_str());
++    }
+     if (const char* t = std::getenv("NTR_STATE_TEST")) {
+         unsigned long long n = 0, m = 0;
+         int r = 1;
