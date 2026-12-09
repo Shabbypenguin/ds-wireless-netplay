@@ -1,0 +1,41 @@
+From b0f1e51d5d18ff966f952947b501e6aaf9fe0a30 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:14:27 -0500
+Subject: [PATCH] diag: log r0-r3, lr_depth, and lr_ring call chain in wrtrace
+
+---
+ runtime/src/runtime.cpp | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index 7c87873..1b77c85 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -201,8 +201,25 @@ static inline void maybe_wrtrace(const NtrCpu* c, uint32_t a, uint32_t v, uint32
+     }
+     const uint32_t fn = g_entry_pos ? g_entries[(g_entry_pos - 1) % 64].addr : 0u;
+     const uint32_t lr = c ? c->r[14] : 0u;
+-    std::fprintf(stderr, "wrtrace frame=%llu fn=%08x lr=%08x addr=%08x val=%08x sz=%u\n",
+-                 (unsigned long long)g_wrtrace_frame, fn, lr, a, v, size);
++    const uint32_t r0 = c ? c->r[0] : 0u;
++    const uint32_t r1 = c ? c->r[1] : 0u;
++    const uint32_t r2 = c ? c->r[2] : 0u;
++    const uint32_t r3 = c ? c->r[3] : 0u;
++    const uint32_t lrd = c ? c->lr_depth : 0u;
++    char chain[8 * 9 + 2];
++    if (c && c->lr_ring && lrd > 0u) {
++        const uint32_t count = lrd < 8u ? lrd : 8u;
++        size_t pos = 0;
++        for (uint32_t i = 0; i < count; ++i) {
++            const uint32_t ring_lr = c->lr_ring[(lrd - count + i) & (NTR_LR_RING - 1)];
++            pos += size_t(std::snprintf(chain + pos, sizeof(chain) - pos, i ? ",%08x" : "%08x", ring_lr));
++        }
++    } else {
++        std::snprintf(chain, sizeof(chain), "-");
++    }
++    std::fprintf(stderr,
++                 "wrtrace frame=%llu fn=%08x lr=%08x addr=%08x val=%08x sz=%u r0=%08x r1=%08x r2=%08x r3=%08x lrd=%u chain=%s\n",
++                 (unsigned long long)g_wrtrace_frame, fn, lr, a, v, size, r0, r1, r2, r3, lrd, chain);
+     std::fflush(stderr);
+ }
+ 
