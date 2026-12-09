@@ -1,6 +1,6 @@
 # Four Swords Recomp: online play design
 
-Status: phase 1 (research) and phase 2 (WM stand-in, lockstep, relay) working in tests; UI not started. Covers 2–4 players over the internet, each running their own copy of the game,
+Status: phase 1 (research) and phase 2 (WM stand-in, lockstep, relay) working in tests; the app UI is built (Multiplayer menu, `kq9e/online_ui.cpp`). Covers 2–4 players over the internet, each running their own copy of the game,
 connected through a small relay server. Nothing here needs players to share ROMs, saves or game data.
 
 ## 1. Goal
@@ -11,7 +11,7 @@ connected through a small relay server. Nothing here needs players to share ROMs
 - Bad network = the game slows down or waits; it never desyncs silently and never corrupts a save.
 - Windows first; the client code stays portable (Linux builds already work).
 
-Out of scope: play with real DS/DSi consoles, Download Play, rollback, spectators, matchmaking with strangers.
+Out of scope: play with real DS/DSi consoles, Download Play, spectators, matchmaking with strangers.
 
 ## 2. Approach
 
