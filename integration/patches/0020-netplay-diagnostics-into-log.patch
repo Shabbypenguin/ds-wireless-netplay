@@ -1,0 +1,26 @@
+From b87dffa58db1a4759a4c3846ffa0f41d1305df80 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:38:25 -0500
+Subject: [PATCH] fix: route netplay diagnostics into log.txt; invert
+ FSR_NET_LOG gate
+
+---
+ kq9e/app.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/kq9e/app.cpp b/kq9e/app.cpp
+index 90d6d52..a772715 100644
+--- a/kq9e/app.cpp
++++ b/kq9e/app.cpp
+@@ -1404,6 +1404,11 @@ int main(int argc, char** argv) {
+     app.settings_path = app_paths_.settings;
+     app.log_file.open(base / "log.txt", std::ios::trunc);
+     app.log("Four Swords Recomp started");
++    fsr::net::set_net_log_sink([&app](const std::string& line) {
++        if (!app.log_file.is_open()) return;
++        app.log_file << "[" << std::fixed << std::setprecision(1) << SDL_GetTicks() / 1000.0 << "s] " << line << "\n";
++        app.log_file.flush();
++    });
+     app.save_path = app_paths_.save;
+     app.backup_dir = base / "saves" / "backups";
+     app.settings = kq9e::load_settings(app.settings_path);

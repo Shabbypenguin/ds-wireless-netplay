@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdarg>
+#include <cctype>
 #include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -148,15 +150,59 @@ void wr32(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr32(c, a, v); }
 void wr16(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr16(c, a, v); }
 void wr8(NtrCpu* c, uint32_t a, uint32_t v) { ntr_wr8(c, a, v); }
 
+static bool net_log_enabled() {
+    const char* v = std::getenv("FSR_NET_LOG");
+    if (!v) return true;  // unset: on by default
+    std::string s(v);
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return !(s == "0" || s == "false" || s == "off" || s == "no");
+}
+
+static std::string format_net_log(const char* fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = std::vsnprintf(nullptr, 0, fmt, ap2);
+    va_end(ap2);
+    if (n < 0) return std::string("net: (format error)");
+    std::string body((size_t)n, '\0');
+    va_list ap3;
+    va_copy(ap3, ap);
+    std::vsnprintf(body.data(), body.size() + 1, fmt, ap3);
+    va_end(ap3);
+    while (!body.empty() && body.back() == '\n') body.pop_back();
+    return "net: " + body;
+}
+
+static std::function<void(const std::string&)> g_net_log_sink;
+
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log(const char* fmt, ...) {
-    static const bool on = std::getenv("FSR_NET_LOG") != nullptr;
+    static const bool on = net_log_enabled();
     if (!on) return;
     va_list ap;
     va_start(ap, fmt);
+    va_list apc;
+    va_copy(apc, ap);
+    std::string sink_text = format_net_log(fmt, apc);
+    va_end(apc);
     std::fprintf(stderr, "net: ");
     std::vfprintf(stderr, fmt, ap);
     va_end(ap);
+    if (g_net_log_sink) g_net_log_sink(sink_text);
+}
+
+void log_always(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void log_always(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    va_list apc;
+    va_copy(apc, ap);
+    std::string sink_text = format_net_log(fmt, apc);
+    va_end(apc);
+    std::fprintf(stderr, "net: ");
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    if (g_net_log_sink) g_net_log_sink(sink_text);
 }
 
 // A callback for the ARM9: the words to write into the callback buffer (index, value) and status block changes.
@@ -967,7 +1013,7 @@ public:
             if (wit == warned_mod_child.end() || wit->second != session) {
                 warned_mod_child[seat] = session;
                 const std::string who = seat_name(seat);
-                log("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
+                log_always("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
                     who.c_str(), seat, (unsigned long long)child_mod_hash, (unsigned long long)local_mod_hash);
                 event = "Blocked " + who + " from joining: mods do not match yours.";
                 add_chat({}, event, true);
@@ -998,12 +1044,12 @@ public:
                 menu_delay = auto_delay();
                 ds_delay = menu_delay;  // frozen for the DataSharing session
                 delay_latched = true;
-                log("delay latched at admission: %d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
+                log_always("delay latched at admission: %d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
                     net.seat_ping(net.seat()), seat, net.seat_ping(seat), net.direct_rtt(seat));
             } else {
                 // Latch already taken: keep the negotiated delay for the lifetime of the group.
                 ds_delay = menu_delay;
-                log("admission declined to retune delay (latched %d)\n", menu_delay);
+                log_always("admission declined to retune delay (latched %d)\n", menu_delay);
             }
         }
         // The child's data counts from a step far enough ahead that no console has used that set yet.
@@ -1458,7 +1504,7 @@ public:
                     group_rollback = p->rollback_mode == 1;
                     roster = p->roster;
                     state = kStChild;
-                    log("connected as aid %d, first step %u, delay %d\n", my_aid, ds_first_set, ds_delay);
+                    log_always("connected as aid %d, first step %u, delay %d\n", my_aid, ds_first_set, ds_delay);
                     const auto& pm = p->mac;
                     const uint32_t s = uint32_t(child_size) << 16 | parent_size;
                     const uint32_t s2 = uint32_t(parent_size + 4) << 16 | uint32_t(child_size + 2);
@@ -1526,7 +1572,7 @@ public:
                     if (wit == warned_mod_parent.end() || wit->second != p.session) {
                         warned_mod_parent[seat] = p.session;
                         const std::string who = seat_name(seat);
-                        log("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
+                        log_always("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
                             who.c_str(), seat, (unsigned long long)p.mod_hash, (unsigned long long)local_mod_hash);
                         event = "Cannot join " + who + "'s group: mods do not match yours.";
                         add_chat({}, event, true);
@@ -1869,8 +1915,8 @@ public:
             if (strikes >= 3 && !desync_warned) {
                 desync_warned = true;
                 event = "The game has gone out of sync with " + seat_name(seat) +
-                        " (what each of you sees may differ). Please send log.txt to the developer.";
-                std::fprintf(stderr, "net: DESYNC with %s at step %u (%d of %d regions differ:%s)\n", seat_name(seat).c_str(),
+                        " (what each of you sees may differ). Please send log.txt from both players to the developer.";
+                log_always("DESYNC with %s at step %u (%d of %d regions differ:%s)\n", seat_name(seat).c_str(),
                              it->first, diff, kHashRegions, which.c_str());
             }
             // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
@@ -2193,6 +2239,8 @@ Service& svc() {
 }  // namespace
 
 NetClient& client() { return svc().net; }
+void set_net_log_sink(std::function<void(const std::string&)> sink) { g_net_log_sink = std::move(sink); }
+void clear_net_log_sink() { g_net_log_sink = nullptr; }
 const std::string& player_name() { return svc().name; }
 void set_player_name(const std::string& name) { svc().name = name.empty() ? "Player" : name.substr(0, kNameLen); }
 bool online() { return svc().net.joined() || svc().net.reconnecting(); }
@@ -2485,12 +2533,12 @@ bool on_ds_start(NtrCpu* c) {
         if (s.delay_latched) {
             // Latch already taken: keep the negotiated delay for the lifetime of the group.
             s.ds_delay = s.menu_delay;
-            log("DataSharing start declined to retune delay (latched %d)\n", s.menu_delay);
+            log_always("DataSharing start declined to retune delay (latched %d)\n", s.menu_delay);
         } else if (!s.children.empty()) {
             s.menu_delay = s.auto_delay();  // children take the parent's (in its announcements)
             s.ds_delay = s.menu_delay;
             s.delay_latched = true;
-            log("delay latched at DataSharing start: %d\n", s.ds_delay);
+            log_always("delay latched at DataSharing start: %d\n", s.ds_delay);
         } else {
             // Solo: sample for responsiveness, but do not latch (no peer to negotiate with).
             s.menu_delay = s.auto_delay();
@@ -2498,7 +2546,7 @@ bool on_ds_start(NtrCpu* c) {
         }
         if (s.roster.empty()) s.roster.push_back({0, 1});
     }
-    log("DataSharing start (aids %x, %u bytes), %s, delay %d\n", aids, len, s.parent ? "parent" : "child", s.ds_delay);
+    log_always("DataSharing start (aids %x, %u bytes), %s, delay %d\n", aids, len, s.parent ? "parent" : "child", s.ds_delay);
     c->r[0] = 0;
     return true;
 }

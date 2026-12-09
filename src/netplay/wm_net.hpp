@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 
 #include "net_client.hpp"
@@ -43,6 +44,12 @@ HoldInfo hold_info();
 void idle();
 void return_to_lobby();  // give up on the missing players now (ends the game's session, as on the hardware)
 void net_note_outer_hold_us(uint64_t us);
+
+// Netplay diagnostics sink. The app installs one so "net:" lines land in log.txt; when none is
+// installed (headless, tests) lines go to stderr only. The sink receives the full "net: ..." text
+// without a trailing newline; the app adds its timestamp + newline.
+void set_net_log_sink(std::function<void(const std::string&)> sink);
+void clear_net_log_sink();
 
 // [MODS] Mod compatibility verification across netplay rooms and groups.
 void set_mod_info(uint64_t hash, const std::string& summary);

@@ -1,6 +1,7 @@
 #include "net_client.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -561,7 +562,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
             }
             if (r.bad || !joined()) continue;
             room_key_ = key;
-            if (static const bool dbg = std::getenv("FSR_NET_LOG") != nullptr; dbg)  // testing: who learns whose address
+            if (static const bool dbg = [](){ const char* v = std::getenv("FSR_NET_LOG"); if (!v) return true; std::string s(v); for (char& c : s) c = (char)std::tolower((unsigned char)c); return !(s == "0" || s == "false" || s == "off" || s == "no"); }(); dbg)  // testing: who learns whose address
                 for (int i = 0; i < kMaxSeats; i++)
                     if (i != seat_ && pub[size_t(i)].valid() && !(peers_[size_t(i)].pub == pub[size_t(i)]))
                         std::fprintf(stderr, "net: the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
