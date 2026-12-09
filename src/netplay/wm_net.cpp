@@ -186,6 +186,8 @@ struct RemoteParent {
     bool open = false;
     bool alive = true;  // false once the group ended (a player left): its children leave too
     int delay = 2;
+    int menu_delay = 0;
+    bool has_menu_delay = false;
     int rollback_mode = -1;  // absent on hosts that infer rollback from the delay
     // [MODS] Host's effective mod hash (0 = vanilla).
     uint64_t mod_hash = 0;
@@ -390,6 +392,9 @@ public:
         uint32_t ds_step = 0;
         bool ds_step_known = false;
         int ds_delay = 0;
+        int play_run = 0;
+        int pending_delay = 0;
+        bool in_play_phase = false;
     };
     void rb_save(Snap& s) const {
         s.frame = frame;
@@ -399,6 +404,9 @@ public:
         s.ds_step = ds_step;
         s.ds_step_known = ds_step_known;
         s.ds_delay = ds_delay;
+        s.play_run = play_run;
+        s.pending_delay = pending_delay;
+        s.in_play_phase = in_play_phase;
     }
     void rb_load(const Snap& s) {
         frame = s.frame;
@@ -408,6 +416,9 @@ public:
         ds_step = s.ds_step;
         ds_step_known = s.ds_step_known;
         ds_delay = s.ds_delay;
+        play_run = s.play_run;
+        pending_delay = s.pending_delay;
+        in_play_phase = s.in_play_phase;
     }
 
     // Desync check
@@ -846,6 +857,7 @@ public:
         w.u8(entry_open && !dead && children.size() < 3 ? 1 : 0);
         w.u8(dead ? 0 : 1);
         w.u8(uint8_t(ds_delay));
+        w.u8(uint8_t(menu_delay));
         const auto b = bss_desc(c);
         w.u16(uint16_t(b.size()));
         w.bytes(b.data(), b.size());
@@ -897,6 +909,13 @@ public:
         p.open = r.u8() != 0;
         p.alive = r.u8() != 0;
         p.delay = r.u8();
+        if (r.remaining() >= 1) {
+            p.menu_delay = r.u8();
+            p.has_menu_delay = true;
+        } else {
+            p.menu_delay = 0;
+            p.has_menu_delay = false;
+        }
         const uint16_t bl = r.u16();
         if (bl > 256) return;
         p.bss.resize(bl);
@@ -1049,8 +1068,8 @@ public:
                 sd.p[aid] = pl;
                 note_real_payload(aid, pl);
                 if (int32_t(st + uint32_t(ds_delay)) < int32_t(ds_step)) {
-                    if (rb_mode()) {
-                        rb_target = std::min(rb_target, st);
+                    if (rb_mode() && st < rb_target) {
+                        rb_target = st;
                         auto dit = preds.find(st);
                         rb_target_delay = (dit != preds.end() && dit->second.delay) ? dit->second.delay : ds_delay;
                     }
@@ -1065,7 +1084,7 @@ public:
                 // A set that ran on a guess for this player: right, or roll back to it.
                 auto pit = preds.find(st);
                 if (pit != preds.end() && (pit->second.mask & (1u << aid))) {
-                    if (pit->second.p[aid] != pl) { rb_target = std::min(rb_target, st); rb_target_delay = pit->second.delay ? pit->second.delay : ds_delay; }
+                    if (pit->second.p[aid] != pl && st < rb_target) { rb_target = st; rb_target_delay = pit->second.delay ? pit->second.delay : ds_delay; }
                     pit->second.mask = uint16_t(pit->second.mask & ~(1u << aid));
                     if (!pit->second.mask && rb_target != st) preds.erase(pit);
                 }
@@ -1426,6 +1445,9 @@ public:
         if (!connecting) return;
         RemoteParent* p = my_parent();
         if (!p) return;
+        if (!p->has_menu_delay) {
+            return;  // reject legacy hosts that do not advertise menu_delay
+        }
         target_session = p->session;
         for (const Child& ch : p->children)
             if (ch.mac == mac) {
@@ -1433,7 +1455,7 @@ public:
                     connected = true;
                     my_aid = ch.aid;
                     ds_first_set = ch.from_step;
-                    menu_delay = p->delay;
+                    menu_delay = p->menu_delay;
                     ds_delay = menu_delay;
                     in_play_phase = false;
                     pending_delay = 0;
@@ -1936,6 +1958,9 @@ public:
             if (parent) ds_first_set = 0;
             ds_step_known = true;
         }
+        // F4: changing ds_delay re-reads up to |menu_delay-2| ring slots at the boundary, so a button tap
+        // exactly on an enter-play/leave-play frame can be lost or doubled in guest edge detection.
+        // Symmetric consoles stay in sync; only human-facing tap timing is affected.
         if (pending_delay && (rb_target == UINT32_MAX || rb_disabled)) {
             log("delay switch: %d -> %d (menu=%d, play=%d, phase=%s)\n", ds_delay, pending_delay, menu_delay, gameplay_delay,
                 in_play_phase ? "play" : "menu");
@@ -2010,7 +2035,7 @@ public:
                     bool allow_switch = false;
                     if (!host_ip) allow_switch = true;
                     else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;
-                    if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
+                    if (rb_target == UINT32_MAX && preds.empty() && allow_switch && desired != ds_delay && !pending_delay) {
                         pending_delay = desired;
                         log("phase boundary (consumed/guessed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
                             host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
@@ -2056,7 +2081,7 @@ public:
             bool allow_switch = false;
             if (!host_ip) allow_switch = true;  // leaving play: switch immediately (longer delay, no pipeline issue)
             else if (play_run >= menu_delay - gameplay_delay + 1) allow_switch = true;  // pipeline drained
-            if (rb_target == UINT32_MAX && allow_switch && desired != ds_delay && !pending_delay) {
+            if (rb_target == UINT32_MAX && preds.empty() && allow_switch && desired != ds_delay && !pending_delay) {
                 pending_delay = desired;
                 log("phase boundary (consumed): %s -> pending delay %d (menu=%d, play=%d) at step %u (consumed %u, run=%d)\n",
                     host_ip ? "enter play" : "leave play", pending_delay, menu_delay, gameplay_delay, ds_step, js, play_run);
