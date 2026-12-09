@@ -105,6 +105,26 @@ static bool is_hash_masked(uint32_t addr) {
     return false;
 }
 
+static inline uint8_t read_guest_u8(const NtrCpu* c, uint32_t addr) {
+    const uint8_t* page = c->read_pages[addr >> 12];
+    return page ? page[addr & 0xFFFu] : 0u;
+}
+
+// Remote-player off-screen indicator entities (type 0x10):
+// - subtype 0x00 (fn_main_02063194): camera-following indicator manager (+50/+54 track local camera 0x0212C628+32/34).
+// - subtype 0x01 (fn_main_020630cc -> fn_main_02076858(0x10, 1, seat)): per-remote-player indicator (+11 < 4).
+// Dynamically allocated in the 0x80-byte entity pool (0x0212F870..0x02134870) on an AID-gated branch (0x0212C4E4).
+static bool is_per_console_indicator_slot(const NtrCpu* c, uint32_t addr) {
+    static constexpr uint32_t kEntityPoolBegin = 0x0212F870u;
+    static constexpr uint32_t kEntityPoolEnd = 0x02134870u;
+    static constexpr uint32_t kEntitySlotSize = 0x80u;
+    if (addr < kEntityPoolBegin || addr >= kEntityPoolEnd) return false;
+    const uint32_t slot_base = kEntityPoolBegin + ((addr - kEntityPoolBegin) / kEntitySlotSize) * kEntitySlotSize;
+    if (read_guest_u8(c, slot_base + 9u) != 0x10u) return false;
+    const uint8_t subtype = read_guest_u8(c, slot_base + 10u);
+    return subtype == 0x00u || (subtype == 0x01u && read_guest_u8(c, slot_base + 11u) < 4u);
+}
+
 struct StateHash {
     std::array<uint32_t, kHashRegions> regions{};
     std::vector<uint8_t> masked;
@@ -1649,7 +1669,8 @@ public:
                 if (!page) continue;
                 const uint8_t* p = page + (a & 0xFFF);
                 for (int k = 0; k < 256; k++) {
-                    if (is_hash_masked(a + uint32_t(k))) {
+                    const uint32_t addr = a + uint32_t(k);
+                    if (is_hash_masked(addr) || is_per_console_indicator_slot(c, addr)) {
                         out.masked.push_back(p[k]);
                         continue;
                     }
