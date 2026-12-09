@@ -97,6 +97,14 @@ constexpr HashMaskRange kHashMask[] = {
     {0x0212F870u + 24u, 0x02134870u, 0x80u, 1u},
     // HUD/popup structs (0x0216EF9C..0x0216EFF0, padded to 0x0216F000): per-console UI state in region 63.
     {0x0216EF9Cu, 0x0216F000u, 0u, 0u},
+    // VBlank VRAM DMA queue (0x0212CC90..0x0212CE90): double-buffered queue of 11-byte descriptors
+    // (u8 cmd, u32 src, u32 dst, u16 len) appended by fn_main_02084590 on an AID-gated branch and
+    // drained to VRAM during VBlank by fn_main_02080ca4; never read by simulation code.
+    {0x0212CC90u, 0x0212CE90u, 0u, 0u},
+    // Local SFX playback state (0x02176218..0x021762D8): SFX id at +4 plus three 0x40-byte audio
+    // state structs and an 8-byte sub-struct, written by fn_main_0208d240 on an AID-gated branch;
+    // referenced only by the SFX trigger, the sound driver and init. Never read by simulation.
+    {0x02176218u, 0x021762D8u, 0u, 0u},
 };
 
 static bool is_hash_masked(uint32_t addr) {
@@ -1913,8 +1921,8 @@ public:
                 desync_warned = true;
                 event = "The game has gone out of sync with " + seat_name(seat) +
                         " (what each of you sees may differ). Please send every log-*.txt in the program folder from both players to the developer.";
-                log_always("DESYNC this_seat=%d peer=%s step=%u regions=%d/%d%s masked_bytes=%d ds_delay=%d rollback=%s\n", net.seat(), seat_name(seat).c_str(),
-                             it->first, diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
+                log_always("DESYNC with %s at step %u (this_seat=%d, %d of %d regions differ:%s, masked %d bytes differ, ds_delay=%d, rollback=%s)\n", seat_name(seat).c_str(), it->first, net.seat(),
+                             diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
             }
             // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
             if (diff) {
