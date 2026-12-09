@@ -544,6 +544,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                      : why == kTooMany       ? "Too many rooms or players from your connection."
                                              : "The relay runs a different version of Four Swords Recomp.";
             if (state_ == RoomState::Joining || (why == kKicked && state_ == RoomState::Joined)) {
+                std::fprintf(stderr, "net: refused by relay (%u): %s\n", why, error_.c_str());
                 state_ = RoomState::Refused;
                 was_joined_ = false;
                 mask_ = 0;
