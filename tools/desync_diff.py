@@ -167,6 +167,8 @@ def report_rbdbg(p1: dict, p2: dict, target_addr: int | None, limit: int) -> Non
         first_step = diffs[0][0]
         label = f" for block 0x{target_addr & ~0xFF:08x}" if target_addr is not None else ""
         print(f"FIRST rbdbgblk diff{label}: step {first_step} ({len(diffs)} total differing step/block pairs)")
+        print("  NOTE: rbdbgblk dumps LIVE RAM at compare_hashes time (>=30 steps after the labeled step),")
+        print("        so these bytes reflect downstream state, not the exact first differing byte at that step.")
         for step, region, addr, h1, h2 in diffs[:limit]:
             print(f"  step {step} region {region} addr 0x{addr:08x}:")
             print(f"    P1: {h1}")
