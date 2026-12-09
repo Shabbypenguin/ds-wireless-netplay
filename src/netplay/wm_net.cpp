@@ -40,6 +40,9 @@ namespace fsr::net {
 
 namespace {
 
+static uint64_t now_us();  // forward declaration (defined later in this TU)
+static bool rbdbg_on();  // forward declaration (defined later in this TU)
+
 // ---- constants ----
 constexpr uint32_t kBusyFlag = 0x02FFFF96;  // bit 0: a callback is in the buffer (ARM9 clears it)
 constexpr uint32_t kTagWm = 10;
@@ -76,6 +79,47 @@ constexpr BlockRun kDesyncBlocks[] = {
 };
 constexpr int kHashRegions = 64;
 constexpr uint32_t kHashEvery = 60;  // steps
+constexpr int kRbdbgMaxBlocks = 64;  // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
+
+// Excluded half-open byte ranges [begin, end) inside kDesyncBlocks. These hold proven per-console presentation
+// state written on branches gated by the local player AID (0x0212C4E4) while surrounding memory is shared sim state.
+struct HashMaskRange {
+    uint32_t begin;   // inclusive
+    uint32_t end;     // exclusive (for strided ranges, exclusive end of the pool)
+    uint32_t stride;  // 0 = single contiguous [begin, end); >0 = len bytes at begin + n * stride
+    uint32_t len;     // bytes per stride when stride > 0
+};
+constexpr HashMaskRange kHashMask[] = {
+    // Entity-pool byte +24 for each 0x80 slot across 0x0212F870..0x02134870: written at 0x02130208 on an
+    // AID-gated branch and never read by simulation code (per-console presentation state).
+    {0x0212F870u + 24u, 0x02134870u, 0x80u, 1u},
+    // HUD/popup structs (0x0216EF9C..0x0216EFF0, padded to 0x0216F000): per-console UI state in region 63.
+    {0x0216EF9Cu, 0x0216F000u, 0u, 0u},
+};
+
+static bool is_hash_masked(uint32_t addr) {
+    for (const HashMaskRange& m : kHashMask) {
+        if (addr < m.begin || addr >= m.end) continue;
+        if (m.stride == 0 || ((addr - m.begin) % m.stride) < m.len) return true;
+    }
+    return false;
+}
+
+struct StateHash {
+    std::array<uint32_t, kHashRegions> regions{};
+    std::vector<uint8_t> masked;
+};
+
+// TEMP DIAGNOSTIC: FSR_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
+static uint32_t hash_every() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("FSR_NET_HASH_EVERY");
+        if (!e) return kHashEvery;
+        const long n = std::strtol(e, nullptr, 10);
+        return n > 0 ? uint32_t(n) : kHashEvery;
+    }();
+    return v;
+}
 
 // ---- helpers ----
 uint32_t rd32(NtrCpu* c, uint32_t a) { return ntr_rd32(c, a); }
@@ -122,11 +166,23 @@ struct RemoteParent {
     bool open = false;
     bool alive = true;  // false once the group ended (a player left): its children leave too
     int delay = 2;
+    int rollback_mode = -1;  // absent on hosts that infer rollback from the delay
+    // [MODS] Host's effective mod hash (0 = vanilla).
+    uint64_t mod_hash = 0;
+    bool has_mod_hash = false;
     std::vector<uint8_t> bss;
     std::vector<Child> children;
     std::vector<RosterChange> roster;
     uint64_t last_ms = 0;
 };
+
+// Accumulated microseconds spent inside ds_step_call's step wait loop during the current frame.
+// ds_step_call adds to it; frame_tick reads and resets it each frame.
+static uint64_t step_wait_us = 0;
+static uint64_t outer_hold_us = 0;
+
+// TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): NtrCpu to dump blocks from for the desync check (set in desync_check).
+static NtrCpu* rbdbg_cpu = nullptr;
 
 class Service {
 public:
@@ -159,6 +215,12 @@ public:
     bool rb_pref = false;      // this player wants rollback (setting)
     bool rb_capable = false;   // this build/runtime can save states
     std::map<int, bool> rb_peer;  // what each seat reported (kPaths flags)
+    // [MODS] Local and per-seat mod hashes (0 = vanilla) + one-shot mismatch warning suppression.
+    uint64_t local_mod_hash = 0;
+    std::string local_mod_summary = "vanilla";
+    std::map<int, uint64_t> peer_mods;
+    std::map<int, uint32_t> warned_mod_parent;
+    std::map<int, uint32_t> warned_mod_child;
     struct Pred {
         uint16_t mask = 0;  // AIDs guessed in this set
         std::array<std::array<uint8_t, kPayloadSize>, kMaxAids> p{};
@@ -178,8 +240,19 @@ public:
     uint64_t rb_rollbacks = 0, rb_frames_rerun = 0, rb_guessed = 0, rb_held = 0, rb_revised = 0;
     uint64_t hash_checks = 0, hash_mismatches = 0;
 
+    bool group_rollback = false;  // immutable from StartParent / admission until reset_group
+    bool offers_rollback() const { return rb_pref && rb_capable && !rb_too_slow; }
+    bool new_group_rollback() const {
+        if (!offers_rollback()) return false;
+        for (int seat = 0; seat < kMaxSeats; ++seat) {
+            if (seat == net.seat() || !(net.seat_mask() & (1u << seat))) continue;
+            auto it = rb_peer.find(seat);
+            if (it == rb_peer.end() || !it->second) return false;
+        }
+        return true;
+    }
     bool rb_mode() const {
-        return rb_pref && rb_capable && !rb_disabled && !rb_too_slow && wm_online && ds_running && ds_step_known && ds_delay == 2 &&
+        return rb_pref && rb_capable && !rb_disabled && !rb_too_slow && wm_online && ds_running && ds_step_known && group_rollback &&
                !dead && (parent || connected);
     }
 
@@ -312,10 +385,46 @@ public:
     }
 
     // Desync check
-    std::map<uint32_t, std::array<uint32_t, kHashRegions>> my_hashes;               // by step
-    std::map<int, std::map<uint32_t, std::array<uint32_t, kHashRegions>>> their_hashes;  // by seat, step
+    std::map<uint32_t, StateHash> my_hashes;               // by step
+    std::map<int, std::map<uint32_t, StateHash>> their_hashes;  // by seat, step
     std::map<int, int> desync_strikes;
     bool desync_warned = false;
+    bool rbdbg_first_logged = false;
+
+    // Scene-transition instrumentation (measurement only).
+    struct TransPending {
+        int seat = 0;
+        bool old_ip = false, new_ip = false;
+        uint32_t old_lf = 0, new_lf = 0;
+    };
+    std::vector<TransPending> trans_pending;
+    std::array<bool, kMaxAids> trans_have{};
+    std::array<bool, kMaxAids> trans_last_ip{};
+    std::array<uint32_t, kMaxAids> trans_last_lf{};
+    std::array<uint64_t, kMaxAids> trans_win_start{};
+    std::array<int, kMaxAids> trans_win_count{};
+    std::array<bool, kMaxAids> trans_suppressed{};
+    std::array<bool, kMaxAids> trans_suppress_noted{};
+
+    void note_real_payload(int aid, const std::array<uint8_t, kPayloadSize>& pl) {
+        if (aid < 0 || aid >= kMaxAids) return;
+        const bool ip = in_play(pl);
+        const uint32_t lf = link_frame(pl);
+        if (!trans_have[aid]) {
+            trans_have[aid] = true;
+            trans_last_ip[aid] = ip;
+            trans_last_lf[aid] = lf;
+            return;
+        }
+        const bool ip_changed = (trans_last_ip[aid] != ip);
+        const bool link_reset = (!ip_changed) && (lf < trans_last_lf[aid]);
+        const bool old_ip = trans_last_ip[aid];
+        const uint32_t old_lf = trans_last_lf[aid];
+        trans_last_ip[aid] = ip;
+        trans_last_lf[aid] = lf;
+        if (!ip_changed && !link_reset) return;
+        trans_pending.push_back({aid, old_ip, ip, old_lf, lf});
+    }
 
     // Room chat
     std::deque<ChatLine> chat;
@@ -374,15 +483,6 @@ public:
     // kPaths); the worst pair sets the delay.
     int auto_delay() const {
         if (fixed_delay) return std::clamp(fixed_delay, 2, 12);
-        if (rb_pref && rb_capable && !rb_too_slow) {  // rollback hides the latency, if every player in the room can do it
-            bool all = true;
-            for (int s = 0; s < kMaxSeats; s++)
-                if (s != net.seat() && (net.seat_mask() & (1u << s))) {
-                    auto it = rb_peer.find(s);
-                    all = all && it != rb_peer.end() && it->second;
-                }
-            if (all) return 2;
-        }
         const int me = net.seat();
         auto rtt = [&](int a, int b) {  // a direct round trip between two seats, -1 if they go through the relay
             int v = -1;
@@ -422,7 +522,9 @@ public:
         Writer w;
         w.u8(kPaths);
         for (int s = 0; s < kMaxSeats; s++) w.u16(net.direct_rtt(s) >= 0 ? uint16_t(net.direct_rtt(s)) : 0xFFFF);
-        w.u8(rb_pref && rb_capable && !rb_too_slow ? 1 : 0);  // flags: bit 0 rollback
+        w.u8(2 | (offers_rollback() ? 1 : 0));  // bit 1: understands explicit group mode
+        // [MODS] Broadcast active mod hash in room keepalive paths packet.
+        w.u64(local_mod_hash);
         net.send(w.b);
     }
     void on_paths(int seat, Reader& r) {
@@ -432,9 +534,17 @@ public:
             x = u == 0xFFFF ? -1 : u;
         }
         const uint8_t flags = r.u8();
+        uint64_t mh = 0;
+        bool has_mh = false;
+        if (r.remaining() >= 8) {
+            mh = r.u64();
+            has_mh = true;
+        }
         if (!r.bad && seat >= 0 && seat < kMaxSeats) {
             paths[seat] = v;
-            rb_peer[seat] = (flags & 1) != 0;
+            rb_peer[seat] = (flags & 3) == 3;
+            // [MODS] Track peer mod hash (older clients without this field default to 0 / vanilla).
+            peer_mods[seat] = has_mh ? mh : 0;
         }
     }
 
@@ -446,6 +556,7 @@ public:
     // Everything about the running group goes away (a new StartParent or StartConnect starts over).
     void reset_group() {
         parent = connecting = connected = false;
+        group_rollback = false;
         children.clear();
         roster.clear();
         steps.clear();
@@ -464,6 +575,7 @@ public:
         rb_slow_episodes.clear();
         desync_strikes.clear();
         desync_warned = false;
+        rbdbg_first_logged = false;
     }
 
     uint32_t mac_lo() const { return uint32_t(mac[0]) | uint32_t(mac[1]) << 8 | uint32_t(mac[2]) << 16 | uint32_t(mac[3]) << 24; }
@@ -549,6 +661,7 @@ public:
         case kApiStartParent: {
             reset_group();
             parent = true;
+            group_rollback = new_group_rollback();
             session = uint32_t(rng()) | 1;
             hosted_session = session;
             entry_open = true;
@@ -720,6 +833,9 @@ public:
             w.u32(roster[i].from);
             w.u16(roster[i].bitmap);
         }
+        // [MODS] Attach parent's active mod hash to group beacon state.
+        w.u64(local_mod_hash);
+        w.u8(group_rollback ? 1 : 0);
         net.send(w.b);
     }
 
@@ -729,6 +845,9 @@ public:
         w.u32(target_session);
         w.bytes(mac.data(), 6);
         w.bytes(target.data(), 6);
+        // [MODS] Attach child's active mod hash to group join request.
+        w.u64(local_mod_hash);
+        w.u8(offers_rollback() ? 1 : 0);
         net.send(w.b);
     }
 
@@ -769,6 +888,12 @@ public:
             rc.bitmap = r.u16();
             p.roster.push_back(rc);
         }
+        // [MODS] Read parent's mod hash if present.
+        if (r.remaining() >= 8) {
+            p.mod_hash = r.u64();
+            p.has_mod_hash = true;
+        }
+        if (r.remaining()) p.rollback_mode = r.u8();
         if (r.bad) return;
         p.last_ms = now_ms();
         // A host that still counts this console in a group it left (it was away when we gave up): tell it again.
@@ -791,13 +916,32 @@ public:
         std::array<uint8_t, 6> cm{}, pm{};
         r.bytes(cm.data(), 6);
         r.bytes(pm.data(), 6);
+        // [MODS] Read child's mod hash (defaults to 0 for legacy unmodded clients).
+        const uint64_t child_mod_hash = r.remaining() >= 8 ? r.u64() : 0;
+        const int offer = r.remaining() ? r.u8() : -1;
         if (r.bad || !parent || dead || pm != mac || (want && want != session)) return;
+        // [MODS] Block mismatched mods from entering the DataSharing group so multiplayer cannot desync silently.
+        if (child_mod_hash != local_mod_hash) {
+            auto wit = warned_mod_child.find(seat);
+            if (wit == warned_mod_child.end() || wit->second != session) {
+                warned_mod_child[seat] = session;
+                const std::string who = seat_name(seat);
+                log("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
+                    who.c_str(), seat, (unsigned long long)child_mod_hash, (unsigned long long)local_mod_hash);
+                event = "Blocked " + who + " from joining: mods do not match yours.";
+                add_chat({}, event, true);
+            }
+            return;
+        }
         for (Child& ch : children)
             if (ch.mac == cm) {
                 ch.last_ms = now_ms();
                 return;
             }
         if (children.size() >= 3 || !entry_open) return;
+        // Don't add a seat to the roster until its session-specific offer agrees.
+        // A legacy peer could enable prediction independently at delay 2.
+        if (want != session || offer < 0 || offer > 1 || (group_rollback && !offer)) return;
         uint16_t used = 1;
         for (const Child& ch : children) used |= uint16_t(1u << ch.aid);
         Child ch;
@@ -865,6 +1009,7 @@ public:
             if ((sd.present & (1u << aid)) && sd.p[aid] != pl && aid != my_aid_now()) {
                 // A player's payload revised after its rollback (see ds_step_call). Used already: roll back to it.
                 sd.p[aid] = pl;
+                note_real_payload(aid, pl);
                 if (int32_t(st + uint32_t(ds_delay)) < int32_t(ds_step)) {
                     if (rb_mode()) rb_target = std::min(rb_target, st);
                     else log("a payload for step %u changed after it was used (desync)\n", st);
@@ -874,6 +1019,7 @@ public:
             if (!(sd.present & (1u << aid))) {
                 sd.p[aid] = pl;
                 sd.present |= uint16_t(1u << aid);
+                note_real_payload(aid, pl);
                 // A set that ran on a guess for this player: right, or roll back to it.
                 auto pit = preds.find(st);
                 if (pit != preds.end() && (pit->second.mask & (1u << aid))) {
@@ -918,7 +1064,7 @@ public:
             for (const Child& ch : children)
                 if (ch.mac == m) return child_lost(ch, seat);
         } else if (connected && sess == target_session && m == target) {
-            parent_lost();
+            parent_lost("host bye");
         }
     }
 
@@ -960,13 +1106,14 @@ public:
         push(cb);
     }
 
-    void parent_lost() {
+    void parent_lost(const char* reason) {
         if (dead) return;
         dead = true;
         RemoteParent* p = my_parent();
         event = (p ? seat_name(p->seat) : std::string("The host")) + " ended the group.";
         ended_session = target_session;
-        log("parent gone: group ends\n");
+        log("parent gone: group ends (%s; child step %u, clock %llu ms)\n",
+            reason, ds_step, (unsigned long long)now_ms());
         Callback cb;
         cb.words = {{0, kApiStartConnect}, {1, 0}, {2, 9u | uint32_t(my_aid) << 16}};
         push(cb);
@@ -983,7 +1130,7 @@ public:
                 std::vector<Child> drop = children;
                 for (const Child& ch : drop) child_lost(ch, ch.seat);
             } else {
-                parent_lost();
+                parent_lost("local room exit");
             }
             return;
         }
@@ -994,7 +1141,7 @@ public:
         } else if (connected) {
             RemoteParent* p = my_parent();
             if (!p || !p->alive || !(net.seat_mask() & (1u << p->seat)) || net.seat_away(p->seat) >= kSeatHoldSeconds)
-                parent_lost();
+                parent_lost("parent unavailable in room");
         }
     }
 
@@ -1135,7 +1282,7 @@ public:
             for (const Child& ch : drop) child_lost(ch, ch.seat);
         } else if (self_lost || (aids & 1u)) {
             const std::string host = seat_name(seat_of_aid(0));
-            parent_lost();
+            parent_lost("hold give-up");
             event = self_lost ? "Could not get back to the relay in time: the group ended."
                               : "Stopped waiting for " + host + ": the group ended.";
         }
@@ -1158,7 +1305,7 @@ public:
         const uint16_t m = r.u8();
         if (r.bad || dead) return;
         if (parent && sess == session) give_up(uint16_t(m & ~1u), false);
-        else if (!parent && connected && sess == target_session && (m & (1u | (1u << my_aid)))) parent_lost();
+        else if (!parent && connected && sess == target_session && (m & (1u | (1u << my_aid)))) parent_lost("received drop");
     }
 
     bool evaluate_hold() {
@@ -1245,6 +1392,7 @@ public:
                     my_aid = ch.aid;
                     ds_first_set = ch.from_step;
                     ds_delay = p->delay;
+                    group_rollback = p->rollback_mode == 1;
                     roster = p->roster;
                     state = kStChild;
                     log("connected as aid %d, first step %u, delay %d\n", my_aid, ds_first_set, ds_delay);
@@ -1265,7 +1413,7 @@ public:
                 return;
             }
         // Not in the host's list any more: it dropped this console (gave up while we were away).
-        if (connected && !dead && now_ms() - p->last_ms < 3000) parent_lost();
+        if (connected && !dead && now_ms() - p->last_ms < 3000) parent_lost("parent announcement omitted child");
     }
 
     // A child hears its parent's beacon about every 200 ms: a BEACON_RECV indication with the parent's current game
@@ -1307,8 +1455,24 @@ public:
         // Parents heard in the last 2 seconds that take players.
         std::vector<const RemoteParent*> found;
         const uint64_t t = now_ms();
-        for (auto& [seat, p] : parents)
-            if (t - p.last_ms < 2000 && p.open && !p.bss.empty()) found.push_back(&p);
+        for (auto& [seat, p] : parents) {
+            if (t - p.last_ms < 2000 && p.open && !p.bss.empty()) {
+                // [MODS] Hide groups whose active mods differ from ours to prevent silent multiplayer desync.
+                if (p.mod_hash != local_mod_hash) {
+                    auto wit = warned_mod_parent.find(seat);
+                    if (wit == warned_mod_parent.end() || wit->second != p.session) {
+                        warned_mod_parent[seat] = p.session;
+                        const std::string who = seat_name(seat);
+                        log("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
+                            who.c_str(), seat, (unsigned long long)p.mod_hash, (unsigned long long)local_mod_hash);
+                        event = "Cannot join " + who + "'s group: mods do not match yours.";
+                        add_chat({}, event, true);
+                    }
+                    continue;
+                }
+                if (p.rollback_mode == 0 || (p.rollback_mode == 1 && offers_rollback())) found.push_back(&p);
+            }
+        }
         Callback cb;
         cb.words = {{0, kApiStartScanEx}, {1, 0}};
         uint32_t at = scan_buf;
@@ -1467,8 +1631,8 @@ public:
         std::fflush(f);
     }
 
-    std::array<uint32_t, kHashRegions> state_hashes(NtrCpu* c) const {
-        std::array<uint32_t, kHashRegions> out{};
+    StateHash state_hashes(NtrCpu* c) const {
+        StateHash out;
         static const int total = [] {
             int n = 0;
             for (const BlockRun& r : kDesyncBlocks) n += r.count;
@@ -1480,11 +1644,17 @@ public:
                 const int region = int(int64_t(i) * kHashRegions / total);
                 const uint32_t a = 0x02000000u + uint32_t(b) * 256;
                 const uint8_t* page = c->read_pages[a >> 12];
-                uint32_t& h = out[size_t(region)];
+                uint32_t& h = out.regions[size_t(region)];
                 if (!h) h = 2166136261u;
                 if (!page) continue;
                 const uint8_t* p = page + (a & 0xFFF);
-                for (int k = 0; k < 256; k++) h = (h ^ p[k]) * 16777619u;
+                for (int k = 0; k < 256; k++) {
+                    if (is_hash_masked(a + uint32_t(k))) {
+                        out.masked.push_back(p[k]);
+                        continue;
+                    }
+                    h = (h ^ p[k]) * 16777619u;
+                }
             }
         return out;
     }
@@ -1493,7 +1663,7 @@ public:
     // for it), and kHashSettle steps have gone by (a player may still revise a payload it sent, after its own
     // rollback). A rollback runs the step again and replaces the pending hash.
     static constexpr uint32_t kHashSettle = 30;
-    std::map<uint32_t, std::array<uint32_t, kHashRegions>> pending_hashes;
+    std::map<uint32_t, StateHash> pending_hashes;
     void send_settled_hashes() {
         while (!pending_hashes.empty()) {
             auto it = pending_hashes.begin();
@@ -1514,9 +1684,10 @@ public:
     }
 
     void desync_check(NtrCpu* c) {
+        if (rbdbg_on()) rbdbg_cpu = c;
         if (!preds.empty()) ask_resend();
         send_settled_hashes();
-        if (ds_step % kHashEvery || ds_step < ds_first_set + uint32_t(ds_delay) + kHashEvery) return;
+        if (ds_step % hash_every() || ds_step < ds_first_set + uint32_t(ds_delay) + hash_every()) return;
         // Only in play: the regions were picked from play (in menus some of them differ between consoles). Decided
         // from the set this step ran on, which every console has the same.
         {
@@ -1528,17 +1699,40 @@ public:
                     return;
         }
         auto h = state_hashes(c);
+        if (rbdbg_on() && c) {
+            auto rd32 = [c](uint32_t a) -> uint32_t {
+                const uint8_t* page = c->read_pages[a >> 12];
+                if (!page) return 0;
+                uint32_t v = 0;
+                std::memcpy(&v, page + (a & 0xFFF), 4);
+                return v;
+            };
+            auto rd8 = [c](uint32_t a) -> uint8_t {
+                const uint8_t* page = c->read_pages[a >> 12];
+                return page ? page[a & 0xFFF] : 0;
+            };
+            log("swaplog step %u slot0 %08x slot1 %08x ent0 %08x ent1 %08x\n",
+                ds_step, rd32(0x0212E578u), rd32(0x0212E608u),
+                rd32(0x0212CE90u + 40u), rd32(0x0212CE90u + 188u));
+            uint32_t permhash = 2166136261u;
+            for (uint32_t i = 0; i < 64u; i++) {
+                permhash = (permhash ^ rd8(0x021349C8u + i)) * 16777619u;
+            }
+            log("rnglog step %u rng %08x permhash %08x idx %02x count %02x\n",
+                ds_step, rd32(0x0212C530u), permhash,
+                unsigned(rd8(0x0212C7A8u + 75u)), unsigned(rd8(0x0212C7A8u + 0u)));
+        }
         if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
                 preds.empty() ? -1 : int(preds.begin()->first));
         // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
         if (fake >= 0 && ds_step >= uint32_t(fake))
-            for (int i = 0; i < 8; i++) h[size_t(i * 8)] ^= 0x5A5A5A5Au;
-        pending_hashes[ds_step] = h;
+            for (int i = 0; i < 8; i++) h.regions[size_t(i * 8)] ^= 0x5A5A5A5Au;
+        pending_hashes[ds_step] = std::move(h);
     }
 
-    void send_hash(uint32_t step, const std::array<uint32_t, kHashRegions>& h) {
+    void send_hash(uint32_t step, const StateHash& h) {
         my_hashes[step] = h;
         while (my_hashes.size() > 20) my_hashes.erase(my_hashes.begin());
         Writer w;
@@ -1546,7 +1740,9 @@ public:
         w.u32(parent ? session : target_session);
         w.u32(step);
         w.u8(kHashRegions);
-        for (uint32_t v : h) w.u32(v);
+        for (uint32_t v : h.regions) w.u32(v);
+        w.u16(uint16_t(h.masked.size()));
+        if (!h.masked.empty()) w.bytes(h.masked.data(), h.masked.size());
         net.send(w.b);
         for (auto& [seat, m] : their_hashes) compare_hashes(seat);
     }
@@ -1555,11 +1751,19 @@ public:
         const uint32_t sess = r.u32(), step = r.u32();
         const int n = r.u8();
         if (n != kHashRegions || dead || sess != (parent ? session : target_session)) return;
-        std::array<uint32_t, kHashRegions> h{};
-        for (uint32_t& v : h) v = r.u32();
+        StateHash h;
+        for (uint32_t& v : h.regions) v = r.u32();
         if (r.bad) return;
+        if (r.remaining() >= 2) {
+            const uint16_t mlen = r.u16();
+            if (mlen > 0) {
+                h.masked.resize(mlen);
+                r.bytes(h.masked.data(), mlen);
+                if (r.bad) return;
+            }
+        }
         auto& m = their_hashes[seat];
-        m[step] = h;
+        m[step] = std::move(h);
         while (m.size() > 20) m.erase(m.begin());
         compare_hashes(seat);
     }
@@ -1576,15 +1780,27 @@ public:
             }
             int diff = 0;
             std::string which;
+            std::array<bool, kHashRegions> differing{};
             for (int i = 0; i < kHashRegions; i++)
-                if (mine->second[size_t(i)] != it->second[size_t(i)]) {
+                if (mine->second.regions[size_t(i)] != it->second.regions[size_t(i)]) {
                     diff++;
+                    differing[size_t(i)] = true;
                     which += " " + std::to_string(i);
                 }
+            int masked_diff = 0;
+            const size_t mlen = std::min(mine->second.masked.size(), it->second.masked.size());
+            for (size_t j = 0; j < mlen; j++)
+                if (mine->second.masked[j] != it->second.masked[j]) masked_diff++;
             int& strikes = desync_strikes[seat];
             hash_checks++;
             if (diff) hash_mismatches++;
-            if (diff) log("desync check: step %u, %d regions differ from %s:%s\n", it->first, diff, seat_name(seat).c_str(), which.c_str());
+            if (diff || masked_diff)
+                log("desync check: step %u, %d regions differ from %s:%s (masked %d bytes differ)\n", it->first, diff,
+                    seat_name(seat).c_str(), which.c_str(), masked_diff);
+            if (diff && rbdbg_on() && !rbdbg_first_logged) {
+                rbdbg_first_logged = true;
+                log("rbdbgfirst step %u seat %d regions %s\n", it->first, seat, which.empty() ? "" : which.c_str() + 1);
+            }
             strikes = diff >= 4 ? strikes + 1 : 0;
             if (strikes >= 3 && !desync_warned) {
                 desync_warned = true;
@@ -1592,6 +1808,59 @@ public:
                         " (what each of you sees may differ). Please send log.txt to the developer.";
                 std::fprintf(stderr, "net: DESYNC with %s at step %u (%d of %d regions differ:%s)\n", seat_name(seat).c_str(),
                              it->first, diff, kHashRegions, which.c_str());
+            }
+            // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
+            if (diff) {
+                if (rbdbg_on()) {
+                    const uint32_t step = it->first;
+                    const int total = [] {
+                        int n = 0;
+                        for (const BlockRun& r : kDesyncBlocks) n += r.count;
+                        return n;
+                    }();
+                    int dumped = 0;
+                    int undumped = 0;
+                    bool truncated = false;
+                    int i = 0;
+                    for (const BlockRun& r : kDesyncBlocks) {
+                        for (int b = r.first; b < r.first + r.count; b++, i++) {
+                            const int region = int(int64_t(i) * kHashRegions / total);
+                            if (!differing[size_t(region)]) continue;
+                            const uint32_t a = 0x02000000u + uint32_t(b) * 256;
+                            const uint8_t* page = rbdbg_cpu ? rbdbg_cpu->read_pages[a >> 12] : nullptr;
+                            if (!page) { undumped++; continue; }
+                            if (dumped >= kRbdbgMaxBlocks) { truncated = true; undumped++; continue; }
+                            const uint8_t* p = page + (a & 0xFFF);
+                            char hex[33];
+                            for (int k = 0; k < 16; k++) {
+                                const uint8_t byte = p[k];
+                                hex[2 * k] = "0123456789abcdef"[byte >> 4];
+                                hex[2 * k + 1] = "0123456789abcdef"[byte & 0xF];
+                            }
+                            hex[32] = '\0';
+                            log("rbdbgblk step %u region %d addr 0x%08x : %s\n", step, region, a, hex);
+                            dumped++;
+                        }
+                    }
+                    if (truncated) log("rbdbgblk step %u truncated %d\n", step, undumped);
+                    // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump all present seat payloads for the differing step.
+                    auto sit = steps.find(step);
+                    if (sit == steps.end()) {
+                        log("rbdbgin step %u missing\n", step);
+                    } else {
+                        for (int s = 0; s < kMaxAids; s++) {
+                            if (!(sit->second.present & (1u << s))) continue;
+                            char phex[kPayloadSize * 2 + 1];
+                            for (int k = 0; k < kPayloadSize; k++) {
+                                const uint8_t byte = sit->second.p[size_t(s)][size_t(k)];
+                                phex[2 * k] = "0123456789abcdef"[byte >> 4];
+                                phex[2 * k + 1] = "0123456789abcdef"[byte & 0xF];
+                            }
+                            phex[kPayloadSize * 2] = '\0';
+                            log("rbdbgin step %u seat %d : %s\n", step, s, phex);
+                        }
+                    }
+                }
             }
             it = theirs.erase(it);
         }
@@ -1630,6 +1899,7 @@ public:
             for (int i = 0; i < kPayloadSize; i++) now[size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             if (now != mine.p[aid]) {
                 mine.p[aid] = now;
+                note_real_payload(aid, mine.p[aid]);
                 rb_revised++;
                 send_steps();
             }
@@ -1637,6 +1907,7 @@ public:
         if (!(mine.present & (1u << aid))) {
             for (int i = 0; i < kPayloadSize; i++) mine.p[aid][size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             mine.present |= uint16_t(1u << aid);
+            note_real_payload(aid, mine.p[aid]);
             // Research (FSR_NET_PAYLOADS=file): this console's payload every step, for rollback's prediction.
             static FILE* pf = std::getenv("FSR_NET_PAYLOADS") ? std::fopen(std::getenv("FSR_NET_PAYLOADS"), "w") : nullptr;
             if (pf) {
@@ -1684,6 +1955,7 @@ public:
         // them ends the session), so a network slower than the delay slows the game down instead. Only a much
         // longer silence returns "no data yet".
         const uint64_t until = now_ms() + 250;
+        const uint64_t wait_begin_us = now_us();
         while (true) {
             auto it = steps.find(js);
             const uint16_t have = it != steps.end() ? it->second.present : 0;
@@ -1691,6 +1963,7 @@ public:
             if (!wait_since) wait_since = now_ms();
             if (now_ms() - wait_since > 100) ask_resend(js, uint16_t(need & ~have));
             if (now_ms() >= until || dead) {
+                step_wait_us += now_us() - wait_begin_us;
                 waiting_for = missing_names(uint16_t(need & ~have));
                 send_steps();
                 return kErrNoDataset;  // not yet: the game calls again next frame (about 60 of these in a row end it)
@@ -1699,6 +1972,7 @@ public:
             pump(c);
             watch_group();
         }
+        step_wait_us += now_us() - wait_begin_us;
         wait_since = 0;
         // As the hardware: aidBitmap is the session's (StartDataSharing), receivedBitmap who sent; each AID's data
         // at its place among aidBitmap's bits (WM_GetSharedDataAddress).
@@ -1724,8 +1998,89 @@ public:
     }
 
     void frame_tick(NtrCpu* c) {
+        // Diagnostic wall-clock frame timing (no behaviour change).
+        static uint64_t prev_us = 0;
+        static int tcount = 0;
+        static double tsum = 0.0;
+        static double tmax = 0.0;
+        static double wsum = 0.0;
+        static double wmax = 0.0;
+        const uint64_t now = now_us();
+        const uint64_t frame_wait = step_wait_us;
+        step_wait_us = 0;
+        const uint64_t frame_outer_hold = outer_hold_us;
+        outer_hold_us = 0;
+        const double frame_ms = (prev_us != 0) ? double(now - prev_us) / 1000.0 : 0.0;
+        if (prev_us != 0) {
+            // A hold is the lockstep waiting for a peer on purpose, not a slow frame.
+            if (frame_ms > 45.0 && ds_step != 0 && hold_kind == HoldKind::None && frame_ms < 1000.0)
+                log("slow frame: %.1f ms (step %u) outer_hold %.1f ms frame_wait %.1f ms\n",
+                    frame_ms, ds_step, double(frame_outer_hold) / 1000.0, double(frame_wait) / 1000.0);
+            tcount++;
+            tsum += frame_ms;
+            if (frame_ms > tmax) tmax = frame_ms;
+            const double wms = double(frame_wait) / 1000.0;
+            wsum += wms;
+            if (wms > wmax) wmax = wms;
+        }
+        // Scene transitions observed this frame: emit before the timing counters reset.
+        if (wm_online) {
+            const double wms = double(frame_wait) / 1000.0;
+            const char* rbstr = rb_mode() ? "on" : "off";
+            for (const auto& tp : trans_pending) {
+                int seat = tp.seat;
+                if (trans_win_start[seat] == 0 || now - trans_win_start[seat] > 10000000ULL) {
+                    trans_win_start[seat] = now;
+                    trans_win_count[seat] = 0;
+                    trans_suppressed[seat] = false;
+                    trans_suppress_noted[seat] = false;
+                }
+                if (trans_suppressed[seat]) {
+                    if (!trans_suppress_noted[seat]) {
+                        log("transition: seat %d suppressed (flood)\n", seat);
+                        trans_suppress_noted[seat] = true;
+                    }
+                    continue;
+                }
+                trans_win_count[seat]++;
+                if (trans_win_count[seat] > 20) {
+                    trans_suppressed[seat] = true;
+                    if (!trans_suppress_noted[seat]) {
+                        log("transition: seat %d suppressed (flood)\n", seat);
+                        trans_suppress_noted[seat] = true;
+                    }
+                    continue;
+                }
+                const char* kind;
+                if (tp.old_ip != tp.new_ip) kind = tp.new_ip ? "enter play" : "leave play";
+                else kind = "link reset";
+                log("transition: step %u seat %d %s link %u->%u frame %.1f ms wait %.1f ms rb %s\n",
+                    ds_step, seat, kind, tp.old_lf, tp.new_lf, frame_ms, wms, rbstr);
+            }
+        }
+        trans_pending.clear();
+        prev_us = now;
+
         frame++;
         cpu = c;
+        if (frame % 120 == 0) {
+            if (tcount > 0) {
+                const double avg = tsum / double(tcount);
+                const double wavg = wsum / double(tcount);
+                log("timing: last 120 frames avg %.1f ms, max %.1f ms, wait avg %.1f ms, wait max %.1f ms\n", avg, tmax, wavg, wmax);
+            }
+            tcount = 0;
+            tsum = 0.0;
+            tmax = 0.0;
+            wsum = 0.0;
+            wmax = 0.0;
+        }
+        // [MODS] Clear cached peer mod state when not in a relay room.
+        if (!net.joined() && !net.reconnecting()) {
+            peer_mods.clear();
+            warned_mod_parent.clear();
+            warned_mod_child.clear();
+        }
         send_paths();
         if (!wm_online) {
             pump(nullptr);  // chat only
@@ -1803,6 +2158,7 @@ struct RbSlot {
     RbInput in;
     ntr::Runtime::StatePtr st;
     Service::Snap snap;
+    std::array<uint32_t, kHashRegions> dbg_hash{};
 };
 ntr::Runtime* g_rt = nullptr;
 std::array<RbSlot, 16> g_ring;
@@ -1811,6 +2167,14 @@ uint32_t g_rerun_until = 0;
 uint64_t g_episode_us = 0;  // when the current rollback started
 static uint64_t now_us() {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): is the rollback save/load round trip lossless?
+static bool rbdbg_on() { static const bool on = std::getenv("FSR_NET_RBDBG") != nullptr; return on; }
+
+static std::array<uint32_t, kHashRegions> rbdbg_hash_now(NtrCpu* c) {
+    if (!c || !rbdbg_on()) return {};
+    return svc().state_hashes(c).regions;
 }
 }  // namespace
 
@@ -1832,7 +2196,7 @@ void set_rollback(bool on) {
     }
     s.paths_sent_ms = 0;
 }
-bool rollback_for_new_group() { return svc().auto_delay() == 2 && svc().rb_pref && svc().rb_capable && !svc().rb_too_slow; }
+bool rollback_for_new_group() { return svc().parent || svc().connected ? svc().group_rollback : svc().new_group_rollback(); }
 bool rollback_too_slow() { return svc().rb_too_slow; }
 bool rollback_available() { return svc().rb_capable; }
 bool rollback_active() { return svc().rb_mode(); }
@@ -1850,6 +2214,9 @@ static void apply_input(const RbInput& in) {
     if (in.tx >= 0) g_rt->touch(in.tx, in.ty);
     else g_rt->release_touch();
 }
+
+// TEMP DIAGNOSTIC (FSR_NET_NODRAW_SKIP=1): draw replayed frames too.
+static bool noskipdraw() { static const bool on = std::getenv("FSR_NET_NODRAW_SKIP") != nullptr; return on; }
 
 bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     Service& s = svc();
@@ -1902,14 +2269,23 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     if (!slot.st) slot.st = g_rt->new_state();
     const uint64_t save_us = now_us();
     if (g_rt->save_state(*slot.st)) {  // back here from a rollback
+        if (rbdbg_on()) {
+            const auto h = rbdbg_hash_now(s.cpu);
+            int first = -1, diff = 0;
+            for (int i = 0; i < kHashRegions; i++)
+                if (slot.dbg_hash[size_t(i)] != h[size_t(i)]) { diff++; if (first < 0) first = i; }
+            log("rbdbg rt step %u  %d regions differ%s%d\n", slot.step, diff,
+                first >= 0 ? " first " : "", first);
+        }
         s.rb_load(slot.snap);
         host_frame = slot.host_frame;
         g_rerun = true;
-        g_rt->set_skip_draw(true);  // frames run again are not shown: not drawn either
+        g_rt->set_skip_draw(noskipdraw() ? false : true);  // frames run again are not shown: not drawn either
         return true;
     }
+    if (rbdbg_on()) slot.dbg_hash = rbdbg_hash_now(s.cpu);
     s.rb_note_save(double(now_us() - save_us) / 1000.0);
-    g_rt->set_skip_draw(g_rerun);
+    g_rt->set_skip_draw(noskipdraw() ? false : g_rerun);
     return g_rerun;
 }
 
@@ -1923,6 +2299,7 @@ HoldInfo hold_info() {
 }
 void idle() { svc().idle(); }
 void return_to_lobby() { svc().return_to_lobby(); }
+void net_note_outer_hold_us(uint64_t us) { outer_hold_us += us; }
 const std::deque<ChatLine>& chat_lines() { return svc().chat; }
 void send_chat(const std::string& text) { svc().send_chat(text); }
 void add_chat_notice(const std::string& text) { svc().add_chat({}, text, true); }
@@ -1934,11 +2311,56 @@ int input_delay() {
     return s.wm_online && s.ds_running ? s.ds_delay : 2;
 }
 
+// [MODS] Public accessors for local & peer mod compatibility in UI and runtime.
+void set_mod_info(uint64_t hash, const std::string& summary) {
+    Service& s = svc();
+    s.local_mod_hash = hash;
+    s.local_mod_summary = summary.empty() ? (hash ? "modded" : "vanilla") : summary;
+    s.paths_sent_ms = 0;
+    s.send_paths();
+}
+
+uint64_t local_mod_hash() { return svc().local_mod_hash; }
+const std::string& local_mod_summary() { return svc().local_mod_summary; }
+
+bool peer_mod_known(int seat) {
+    Service& s = svc();
+    return s.peer_mods.find(seat) != s.peer_mods.end();
+}
+
+uint64_t peer_mod_hash(int seat) {
+    Service& s = svc();
+    auto it = s.peer_mods.find(seat);
+    return it != s.peer_mods.end() ? it->second : 0;
+}
+
+bool peer_mod_match(int seat) {
+    Service& s = svc();
+    auto it = s.peer_mods.find(seat);
+    return it == s.peer_mods.end() || it->second == s.local_mod_hash;
+}
+
+bool any_mod_mismatch() {
+    Service& s = svc();
+    const int me = s.net.seat();
+    for (int i = 0; i < kMaxSeats; i++) {
+        if (i == me || !(s.net.seat_mask() & (1u << i))) continue;
+        auto it = s.peer_mods.find(i);
+        if (it != s.peer_mods.end() && it->second != s.local_mod_hash) return true;
+    }
+    return false;
+}
+
 void init_from_env() {
     static bool done = false;
     if (done) return;
     done = true;
     ntr::nitro::set_frame_hook(&on_frame);
+    // [MODS] Optional env override for automated mod-hash netplay testing.
+    if (const char* mh = std::getenv("FSR_NET_MOD_HASH"); mh && mh[0]) {
+        const uint64_t h = std::strtoull(mh, nullptr, 16);
+        set_mod_info(h, h ? ("env [" + std::string(mh) + "]") : "vanilla");
+    }
     const char* e = std::getenv("KQ9E_NET");
     if (const char* d = std::getenv("KQ9E_NET_DELAY")) svc().fixed_delay = std::atoi(d);
     if (!e) return;
@@ -1959,7 +2381,8 @@ void init_from_env() {
     }
     set_player_name(name);
     if (!svc().net.open(host, port)) std::fprintf(stderr, "net: %s\n", svc().net.error().c_str());
-    svc().net.join(room, player_name(), "", true);
+    const char* pw = std::getenv("KQ9E_NET_PASS");
+    svc().net.join(room, player_name(), pw ? pw : "", true);
 }
 
 bool on_pxi_send(NtrCpu* c) {

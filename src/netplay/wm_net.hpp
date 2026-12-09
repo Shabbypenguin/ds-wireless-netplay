@@ -42,6 +42,16 @@ bool holding();
 HoldInfo hold_info();
 void idle();
 void return_to_lobby();  // give up on the missing players now (ends the game's session, as on the hardware)
+void net_note_outer_hold_us(uint64_t us);
+
+// [MODS] Mod compatibility verification across netplay rooms and groups.
+void set_mod_info(uint64_t hash, const std::string& summary);
+uint64_t local_mod_hash();
+const std::string& local_mod_summary();
+bool peer_mod_known(int seat);
+uint64_t peer_mod_hash(int seat);
+bool peer_mod_match(int seat);
+bool any_mod_mismatch();
 
 // Rollback (docs/ROLLBACK.md). The frame driver: the host calls rollback_point() at the end of every frame, after
 // giving the runtime the next frame's input (not while rollback_rerunning(): then rollback_point() replays the
@@ -79,7 +89,7 @@ void add_chat_notice(const std::string& text);
 int chat_unread();
 void chat_mark_read();
 
-// Testing: KQ9E_NET=host:port/room/name (joins at start), KQ9E_NET_DELAY=frames (fixed delay).
+// Testing: KQ9E_NET=host:port/room/name (joins at start), KQ9E_NET_PASS=password (room password), KQ9E_NET_DELAY=frames (fixed delay).
 void init_from_env();
 
 // Hooks (kq9e/config/hooks.txt glue): return true when handled natively.
