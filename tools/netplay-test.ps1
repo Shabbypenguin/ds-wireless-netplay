@@ -12,7 +12,8 @@ param(
     [switch]$LocalRelay,
     [switch]$Rollback,
     [switch]$Warp,
-    [int]$ShotEvery = 0
+    [int]$ShotEvery = 0,
+    [double]$Fps = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -158,6 +159,7 @@ try {
         $psi.EnvironmentVariables["KQ9E_NET_PASS"] = $Password
         $psi.EnvironmentVariables["FSR_NET_LOG"] = "1"
         if ($Rollback) { $psi.EnvironmentVariables["FSR_NET_ROLLBACK"] = "1" }
+        if ($Fps -gt 0) { $psi.EnvironmentVariables["KQ9E_HEADLESS_FPS"] = "$Fps" }
 
         $p = New-Object System.Diagnostics.Process
         $p.StartInfo = $psi
@@ -297,6 +299,7 @@ try {
     Write-Host "HostBeginFrame: $HostBeginFrame"
     Write-Host "Rollback: $(if ($Rollback) { 'yes' } else { 'no' })"
     Write-Host "ShotEvery: $ShotEvery"
+    Write-Host "Fps: $(if ($Fps -gt 0) { "$Fps" } else { "uncapped" })"
     Write-Host ""
     Write-Host "Launch offsets (from first launch):"
     for ($i = 1; $i -le $Players; $i++) {
