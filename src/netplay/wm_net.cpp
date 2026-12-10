@@ -535,6 +535,9 @@ public:
     // child
     uint32_t scan_buf = 0;
     int scan_timer = -1;
+    uint64_t scan_start_ms = 0;
+    bool scan_retry_logged = false;
+    uint32_t scan_wait_ms = 3000;  // FSR_NET_SCAN_WAIT_MS (default 3000)
     bool connecting = false, connected = false;
     std::array<uint8_t, 6> target{};
     uint32_t target_session = 0;
@@ -665,6 +668,10 @@ public:
         delay_latched = false;
         ds_delay = 2;
         menu_delay = 4;
+        // Clear any pending scan retry state so a deferred callback cannot outlive the scan.
+        scan_timer = -1;
+        scan_start_ms = 0;
+        scan_retry_logged = false;
     }
 
     uint32_t mac_lo() const { return uint32_t(mac[0]) | uint32_t(mac[1]) << 8 | uint32_t(mac[2]) << 16 | uint32_t(mac[3]) << 24; }
@@ -787,10 +794,14 @@ public:
             scan_buf = a[1];
             state = kStScan;
             scan_timer = 6;  // ~3 channels x 31 ms
+            scan_start_ms = now_ms();
+            scan_retry_logged = false;
             return;
         }
         case kApiEndScan: {
             scan_timer = -1;
+            scan_start_ms = 0;
+            scan_retry_logged = false;
             state = kStIdle;
             Callback cb;
             cb.words = {{0, api}, {1, 0}};
@@ -850,6 +861,9 @@ public:
             connected = connecting = parent = false;
             children.clear();
             state = kStIdle;
+            scan_timer = -1;
+            scan_start_ms = 0;
+            scan_retry_logged = false;
             Callback cb = simple(api);
             cb.status = {{0x000, kStIdle}, {0x00c, 0}, {0x030, 0}, {0x034, 0}, {0x038, 0}, {0x03c, 0}, {0x0c0, 1}};
             cb.status16 = {{0x182, 0}, {0x188, 0}};
@@ -858,6 +872,9 @@ public:
         }
         case kApiPowerOff: {
             state = kStReady;
+            scan_timer = -1;
+            scan_start_ms = 0;
+            scan_retry_logged = false;
             Callback cb = simple(api);
             cb.status = {{0x000, kStReady}};
             push(cb);
@@ -1569,8 +1586,9 @@ public:
     }
 
     void scan_tick(NtrCpu* c) {
+        // A deferred callback must not outlive the scan: cancel any pending retry once we are no longer scanning.
+        if (state != kStScan) { scan_timer = -1; return; }
         if (scan_timer < 0 || --scan_timer > 0) return;
-        scan_timer = -1;
         // Parents heard in the last 2 seconds that take players.
         std::vector<const RemoteParent*> found;
         const uint64_t t = now_ms();
@@ -1592,6 +1610,25 @@ public:
                 if (p.rollback_mode == 0 || (p.rollback_mode == 1 && offers_rollback())) found.push_back(&p);
             }
         }
+        // No parent visible yet but other seats are in the room: the host may not have started
+        // its group yet. Retry the scan instead of delivering empty results so the game's menu
+        // stays in "searching" state and frame-counted button presses cannot select "Create".
+        if (found.empty() && net.joined()) {
+            const uint8_t others = uint8_t(net.seat_mask() & ~(1u << net.seat()));
+            if (others && scan_start_ms && t - scan_start_ms < scan_wait_ms) {
+                if (!scan_retry_logged) {
+                    scan_retry_logged = true;
+                    log("scan: no parent visible, %d other seat(s) in room, retrying\n",
+                        __builtin_popcount(others));
+                }
+                scan_timer = 3;
+                return;
+            }
+        }
+        if (scan_retry_logged)
+            log("scan: delivering results (%zu parent(s), %.1f s elapsed)\n",
+                found.size(), scan_start_ms ? double(t - scan_start_ms) / 1000.0 : 0.0);
+        scan_timer = -1;
         Callback cb;
         cb.words = {{0, kApiStartScanEx}, {1, 0}};
         uint32_t at = scan_buf;
@@ -2511,6 +2548,10 @@ void init_from_env() {
     }
     const char* e = std::getenv("KQ9E_NET");
     if (const char* d = std::getenv("KQ9E_NET_DELAY")) svc().fixed_delay = std::atoi(d);
+    if (const char* w = std::getenv("FSR_NET_SCAN_WAIT_MS")) {
+        const int v = std::atoi(w);
+        if (v > 0) svc().scan_wait_ms = uint32_t(v);
+    }
     if (!e) return;
     std::string v = e, host = "127.0.0.1", room = "test", name = "Player";
     uint16_t port = 27400;
