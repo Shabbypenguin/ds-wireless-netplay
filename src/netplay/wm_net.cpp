@@ -1059,6 +1059,8 @@ public:
                 ch.last_ms = now_ms();
                 return;
             }
+        // A latched session must not admit latecomers even if the game reopens the entry.
+        if (play_started) { log("admission refused: session in play\n"); return; }
         if (children.size() >= 3 || !entry_open) return;
         // Don't add a seat to the roster until its session-specific offer agrees.
         // A legacy peer could enable prediction independently at delay 2.
