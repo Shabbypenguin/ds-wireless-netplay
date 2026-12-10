@@ -530,6 +530,7 @@ public:
     uint16_t parent_size = 0xE4, child_size = 0x38;
     int beacon_timer = 0;
     bool entry_open = true;  // WM_SetEntry: the group takes new players
+    bool play_started = false;  // latched once the group has closed entry (stage/room begun); stays closed for the session
     std::vector<Child> children;
 
     // child
@@ -650,6 +651,7 @@ public:
         steps.clear();
         ds_running = ds_step_known = false;
         dead = false;
+        play_started = false;
         wait_since = 0;
         my_hashes.clear();
         their_hashes.clear();
@@ -826,7 +828,12 @@ public:
         }
         case 0x21: {  // SET_ENTRY: a[1] = new players allowed
             entry_open = a[1] != 0;
-            log("entry %s\n", entry_open ? "open" : "closed");
+            if (!entry_open && !play_started) {
+                play_started = true;
+                log("entry closed: in play\n");
+            } else {
+                log("entry %s\n", entry_open ? "open" : "closed");
+            }
             push(simple(api));
             return;
         }
@@ -920,7 +927,7 @@ public:
         w.u8(kParentState);
         w.u32(session);
         w.bytes(mac.data(), 6);
-        w.u8(entry_open && !dead && children.size() < 3 ? 1 : 0);
+        w.u8(entry_open && !dead && children.size() < 3 && !play_started ? 1 : 0);
         w.u8(dead ? 0 : 1);
         w.u8(uint8_t(ds_delay));
         w.u8(uint8_t(menu_delay));
