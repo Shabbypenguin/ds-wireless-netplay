@@ -6,7 +6,10 @@ param(
     [string]$Save = "",
     [string]$Rom = "G:\OpenCode\Assests\FSAE\rom.nds",
     [string]$Module = "G:\OpenCode\Assests\FSAE\kq9e_game.dll",
-    [int]$Frames = 36000
+    [int]$Frames = 36000,
+    [double]$Fps = 60,
+    [string]$Script = "",
+    [int]$InputAfter = 6000
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,8 +42,12 @@ for ($i = 1; $i -le $Players; $i++) {
     $env:KQ9E_NET_PASS = $Password
     $env:FSR_NET_LOG = "1"
     $env:FSR_NET_ROLLBACK = "1"
+    if ($Fps -gt 0) { $env:KQ9E_HEADLESS_FPS = "$Fps" } else { Remove-Item Env:KQ9E_HEADLESS_FPS -ErrorAction SilentlyContinue }
 
     $argList = @("--rom", $Rom, "--module", $Module, "--frames", $Frames, "--save", $saves_i, "--input-file", $inp_i, "--shot-every", "0")
+    if ($Script -ne "") {
+        $argList += @("--script", $Script, "--input-after", "$InputAfter")
+    }
 
     Start-Process -FilePath $headless -ArgumentList $argList -WorkingDirectory $root `
         -RedirectStandardError $errs_i -RedirectStandardOutput $outs_i -WindowStyle Hidden | Out-Null

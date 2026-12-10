@@ -1,0 +1,64 @@
+From 60f72fdcc0327cde3956bc0efb1533f501b29fa1 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:48:27 -0500
+Subject: [PATCH] feat: --input-after handover and netplay-live
+ -Fps/-Script/-InputAfter
+
+---
+ kq9e/headless.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/kq9e/headless.cpp b/kq9e/headless.cpp
+index 5b358c2..081eb76 100644
+--- a/kq9e/headless.cpp
++++ b/kq9e/headless.cpp
+@@ -126,6 +126,8 @@ public:
+     std::string save_path;
+     // Live input (--input-file): re-read each frame when the file changes.
+     std::string input_file;
++    uint64_t input_after = 0;          // 0 = live input from the start
++    bool input_takeover_logged = false;
+     Step input_state{};
+     bool input_have_state = false;
+     std::filesystem::file_time_type input_mtime{};
+@@ -224,7 +226,12 @@ public:
+         live.held = 0;
+         live.tx = -1;
+         live.ty = -1;
+-        if (!input_file.empty()) {
++        const bool live_now = !input_file.empty() && (input_after == 0 || frame >= input_after);
++        if (live_now) {
++            if (input_after > 0 && !input_takeover_logged) {
++                input_takeover_logged = true;
++                std::fprintf(stderr, "live input: taking over at frame %llu\n", (unsigned long long)frame);
++            }
+             refresh_input();
+             if (input_have_state && rt) {
+                 live.held = input_state.keys;
+@@ -381,6 +388,7 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--out")) host.out = next();
+         else if (!std::strcmp(argv[i], "--script")) script_path = next();
+         else if (!std::strcmp(argv[i], "--input-file")) input_file_path = next();
++        else if (!std::strcmp(argv[i], "--input-after")) host.input_after = std::strtoull(next(), nullptr, 10);
+         else if (!std::strcmp(argv[i], "--save")) host.save_path = next();
+         // [MODS] Optional --mods-dir / --mods path for headless mod verification.
+         else if (!std::strcmp(argv[i], "--mods-dir") || !std::strcmp(argv[i], "--mods")) mods_dir = next();
+@@ -395,7 +403,7 @@ int main(int argc, char** argv) {
+         }
+     }
+     if (rom_path.empty() || module_path.empty()) {
+-        std::fprintf(stderr, "usage: kq9e-headless --rom game.nds --module libkq9e_game.so [--frames N] [--shot-every K] [--out DIR] [--script FILE] [--input-file PATH]\n");
++        std::fprintf(stderr, "usage: kq9e-headless --rom game.nds --module libkq9e_game.so [--frames N] [--shot-every K] [--out DIR] [--script FILE] [--input-file PATH] [--input-after FRAME]\n");
+         return 2;
+     }
+     std::ifstream f(rom_path, std::ios::binary);
+@@ -420,6 +428,9 @@ int main(int argc, char** argv) {
+     if (!input_file_path.empty()) {
+         host.input_file = input_file_path;
+         std::fprintf(stderr, "headless: live input active from %s\n", input_file_path.c_str());
++    } else if (host.input_after > 0) {
++        std::fprintf(stderr, "headless: warning: --input-after ignored (no --input-file)\n");
++        host.input_after = 0;
+     }
+     if (const char* t = std::getenv("NTR_STATE_TEST")) {
+         unsigned long long n = 0, m = 0;
