@@ -11,7 +11,8 @@ echo.
 echo   Play as normal, including online, until the slowdown happens.
 echo   Then close the game normally. This window will finish on its own.
 echo.
-FourSwordsRecomp.exe 2> "%OUTFILE%"
+rem Capture stderr (where netplay logs go) but drop chat lines ("net: chat from ...").
+FourSwordsRecomp.exe 2>&1 1>nul | findstr /V /B /C:"net: chat from " > "%OUTFILE%"
 echo.
 echo   Done. Attach this file to a bug report or issue:
 echo     %CD%\%OUTFILE%

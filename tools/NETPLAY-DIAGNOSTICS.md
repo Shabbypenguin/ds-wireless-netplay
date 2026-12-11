@@ -27,9 +27,9 @@ to send.
 
 It does **not** record personal data, your ROM, your save, or your whole desktop.
 **Chat is never written to the game's `log-<pid>.txt`** - it goes to stderr only,
-by construction. But the `.bat` captures **stderr**, and chat lines appear on
-stderr, so a `netlog-*.txt` produced by that script **can** contain chat. Check
-it before sending and delete any chat lines - the timings are what matter.
+by construction. The `.bat` captures stderr but filters out chat lines
+(`net: chat from ...`), so the `netlog-*.txt` it produces should not contain chat.
+`log-<pid>.txt` never does.
 
 ## Notes
 
@@ -41,6 +41,6 @@ it before sending and delete any chat lines - the timings are what matter.
   DataSharing start) are always logged regardless.
 - The game's own `log-<pid>.txt` now contains the netplay lines, and is worth
   sending too - send every `log-*.txt` if several instances ran. The `.bat`
-  captures stderr, which double-clicking the exe throws away, and a
-  `netlog-*.txt` from it can contain chat; `log-<pid>.txt` never does.
+  captures stderr, which double-clicking the exe throws away, and filters chat
+  lines out of that capture; `log-<pid>.txt` never contains chat.
 - Rollback must be ON in Preferences for the run to be useful.
