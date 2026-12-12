@@ -27,6 +27,7 @@ permissions:
 jobs:
   linux:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x64
@@ -34,16 +35,18 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.21
     steps:
       - uses: actions/checkout@v4
+      # Built inside Alpine with docker run rather than as a job container: GitHub's JavaScript actions
+      # (checkout, upload-artifact) don't run inside Alpine containers on Arm64 runners.
       - name: Build (static, musl)
         run: |
-          apk add --no-cache g++
-          g++ -std=c++20 -O2 -static -s -Isrc/netplay src/relay/relay_main.cpp -o fsr-relay
-          g++ -std=c++20 -O2 -Isrc/netplay tests/test_protocol.cpp -o test_protocol
-          ./test_protocol
-          ./fsr-relay --help
+          docker run --rm -v "$PWD":/src -w /src alpine:3.21 sh -ec '
+            apk add --no-cache g++
+            g++ -std=c++20 -O2 -static -s -Isrc/netplay src/relay/relay_main.cpp -o fsr-relay
+            g++ -std=c++20 -O2 -Isrc/netplay tests/test_protocol.cpp -o test_protocol
+            ./test_protocol
+            ./fsr-relay --help'
       - uses: actions/upload-artifact@v4
         with:
           name: fsr-relay-linux-${{ matrix.arch }}
