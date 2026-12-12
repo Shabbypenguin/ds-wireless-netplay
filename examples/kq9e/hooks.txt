@@ -1,0 +1,47 @@
+# Recompiler hooks for KQ9E (Four Swords Anniversary Edition).
+# Format: <module> <address> replace|before|instead <c_function>
+
+# TWL SDK thread context switches: guest threads run on host fibers (runtime/src/nitro.cpp).
+main 02017eb8 replace ntr_nitro_save_context   # OS_SaveContext
+main 02017f04 replace ntr_nitro_load_context   # OS_LoadContext
+main 02017e4c replace ntr_nitro_init_context   # OS_InitContext
+
+# IRQ dispatch (table at 0x02FE0020; returns into OS_IrqHandler_ThreadSwitch at 0x01FF8148).
+itcm 01ff80f0 replace kq9e_os_irq_handler      # OS_IrqHandler
+
+# The ARM7's (when it runs as recompiled code, docs/ARM7.md)
+arm7 037c52ac replace ntr_arm7_init_context    # OS_InitContext (ARM7)
+arm7 037c5318 replace ntr_arm7_save_context    # OS_SaveContext (ARM7)
+arm7 037c534c replace ntr_arm7_load_context    # OS_LoadContext (ARM7)
+arm7 037c3dd0 replace kq9e_arm7_irq_handler    # OS_IrqHandler (ARM7)
+
+# BIOS call wrappers in the ARM9 secure area (0x02004000-0x020047FF). That area is KEY1-encrypted in the dump and
+# decrypting it needs a console BIOS, so these are described here instead of recompiled: each is "svc N; bx lr"
+# (Mod: "svc 9; mov r0, r1"; VBlankIntrWait: "mov r2, #0; svc 5"). The rest of the area is filler.
+main 0200406e replace kq9e_svc_BitUnPack                            # svc 0x10
+main 020040d8 replace kq9e_svc_Div                                  # svc 0x09
+main 02004146 replace kq9e_svc_WaitByLoop                           # svc 0x03
+main 020041a6 replace kq9e_svc_RLUnCompReadByCallbackWrite16bit     # svc 0x15
+main 02004224 replace kq9e_svc_CpuSet                               # svc 0x0b
+main 020042a4 replace kq9e_svc_CpuFastSet                           # svc 0x0c
+main 02004302 replace kq9e_svc_HuffUnCompReadByCallback             # svc 0x13
+main 0200437a replace kq9e_svc_RLUnCompReadNormalWrite8bit          # svc 0x14
+main 020043d4 replace kq9e_svc_LZ77UnCompReadByCallbackWrite16bit   # svc 0x12
+main 0200443c replace kq9e_svc_SoftReset                            # svc 0x00
+main 020044aa replace kq9e_svc_GetCRC16                             # svc 0x0e
+main 020044fc replace kq9e_svc_Mod                                  # svc 0x09
+main 02004558 replace kq9e_svc_IntrWait                             # svc 0x04
+main 020045c6 replace kq9e_svc_IsDebugger                           # svc 0x0f
+main 02004640 replace kq9e_svc_Halt                                 # svc 0x06
+main 020046bc replace kq9e_svc_VBlankIntrWait                       # svc 0x05
+main 02004728 replace kq9e_svc_Sqrt                                 # svc 0x0d
+main 02004798 replace kq9e_svc_LZ77UnCompReadNormalWrite8bit        # svc 0x11
+
+# Netplay research: WM_StepDataSharing, with optional extra latency (KQ9E_DS_EXTRA).
+main 02020564 instead kq9e_wm_step_datasharing  # WM_StepDataSharing
+main 02028944 instead kq9e_link_inputs_ready    # link: buttons for frame-2 in? (KQ9E_INPUT_DELAY)
+main 02029650 instead kq9e_link_take_inputs     # link: use buttons of frame-3 (KQ9E_INPUT_DELAY)
+main 0201a1dc instead kq9e_pxi_send_word       # PXI_SendWordByFifo (WM commands: tag 10)
+main 0201eedc before kq9e_wm_receive           # WmReceiveFifo (WM callbacks from the ARM7)
+main 020202d8 instead kq9e_wm_start_datasharing  # WM_StartDataSharing (online play: lockstep)
+main 02020518 instead kq9e_wm_end_datasharing    # WM_EndDataSharing
