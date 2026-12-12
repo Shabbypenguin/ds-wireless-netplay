@@ -33,7 +33,6 @@ It was built for **Four Swords Recomp**, a PC port of *The Legend of Zelda: Four
 - [Where things came from (history)](#where-things-came-from-history)
 - [Using it in another game](#using-it-in-another-game)
 - [Testing tools](#testing-tools)
-- [The lobby and warp stutter fix](#the-lobby-and-warp-stutter-fix)
 - [Known limits](#known-limits)
 - [FAQ](#faq)
 - [Credits and licence](#credits-and-licence)
@@ -142,13 +141,32 @@ co-op are two examples.
 The relay is the one part of this repository that builds and runs on its own. It is a single C++ file with no
 dependencies beyond the standard library and sockets.
 
-**Build** (any of these):
+**Prebuilt** (once the first release is tagged):
+
+- **Linux** (x64 and arm64, fully static, runs on any distribution) and **Windows** (x64): download
+  `fsr-relay-linux-x64`, `fsr-relay-linux-arm64` or `fsr-relay-windows-x64.exe` from the
+  [Releases page](https://github.com/Shabbypenguin/ds-wireless-netplay/releases). `SHA256SUMS.txt` lists the
+  checksums.
+- **Docker** (amd64 and arm64): `ghcr.io/shabbypenguin/fsr-relay:latest`
+
+```
+docker run -d --name fsr-relay --restart unless-stopped -p 27400:27400/udp ghcr.io/shabbypenguin/fsr-relay:latest
+```
+
+`compose.example.yml` is a Compose version with the status page published on `127.0.0.1` only. The image is an empty
+container holding just the static relay, running as an unprivileged user.
+
+**Build it yourself** (any of these):
 
 ```
 cmake -S . -B build && cmake --build build              # builds fsr-relay and the protocol test
 g++ -std=c++20 -O2 -Isrc/netplay src/relay/relay_main.cpp -o fsr-relay                                   # Linux
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -Isrc/netplay src/relay/relay_main.cpp -o fsr-relay.exe -lws2_32 -static  # Windows
+docker build -t fsr-relay .                                                                               # Docker
 ```
+
+All three come from the same single source file; `.github/workflows/relay.yml` builds them on every change to the
+relay and publishes them when a version tag (`v*`) is pushed.
 
 **Run:**
 
@@ -187,6 +205,8 @@ Open the UDP port on the server's firewall and give players the server's address
 | `tests/test_protocol.cpp` | Wire-format test |
 | `docs/` | Design (`NETPLAY.md`), rollback (`ROLLBACK.md`), desync tooling, testing, and `INTEGRATION.md` |
 | `CMakeLists.txt` | Builds the relay and the protocol test |
+| `Dockerfile`, `compose.example.yml` | The relay as a container image, and an example Compose service |
+| `.github/workflows/relay.yml` | Builds the relay for Linux, Windows and Docker; publishes on version tags |
 
 **Paths in the older docs.** `docs/NETPLAY.md`, `docs/ROLLBACK.md`, `docs/DESYNC_TOOLING.md` and
 `docs/NETPLAY_TESTING.md` were written inside Four Swords Recomp and use its paths:
@@ -240,29 +260,6 @@ Four Swords is the worked example for every step.
 - `tools/netplay-live.ps1` starts headless players that a person can drive live.
 - `tools/desync_diff.py` lines up two players' desync logs step by step to find the first difference.
 - `tools/NETPLAY-DIAGNOSTICS.md` explains the log files players can send in when something goes wrong.
-
-## The lobby and warp stutter fix
-
-Players saw the game hitch in the lobby and on every room change. The OpenCode agents traced and fixed it on
-2026-12-09; the commits are in this history.
-
-- **Cause.** In menus and transitions the game spaces its data exchanges two "delays" apart, so it stalls whenever
-  two delays' worth of frames is shorter than the round trip between players. Earlier measurements also hid the
-  problem, because the headless test runner ran uncapped and finished menus faster than the network.
-- **`2990522`** works the delay out from the real player-to-player round trip when someone joins.
-- **`7a58c9e`** tried a long delay in menus and a short one in gameplay. It desynced over a real relay, so it was
-  removed. That removal was a correctness fix.
-- **`7f45346`** freezes one delay, agreed when a player joins, for the whole session.
-- **`35773aa`** keeps that delay for the group's lifetime, closing two paths that could change it after a player
-  had already adopted it.
-- **`f3519e7`, `06d8961`** add 60 fps pacing to the test harness so timing results mean something.
-
-Measured at 60 fps through a real relay (2 players, rollback, 9000 frames): with the agreed delay of 7, one player
-had no slow frames and the other one (waiting for its first data on join). Forcing a delay of 2 gave about 690 slow
-lobby frames each.
-
-Also worth knowing: **`fa04c63`** fixed desync-check packets that had grown past the relay's 1200-byte limit and
-were being silently dropped.
 
 ## Known limits
 
