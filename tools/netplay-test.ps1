@@ -26,8 +26,11 @@ $framesSupplied = $PSBoundParameters.ContainsKey('Frames')
 if (-not (Test-Path $headless)) { Write-Host "missing $headless"; exit 1 }
 if (-not (Test-Path $Save)) { Write-Host "missing save $Save"; exit 1 }
 if ($Warp -and $Players -ne 2 -and $Players -ne 4) {
-    Write-Host "ERROR: -Warp is verified for 2 or 4 players only. The pads move with player count." -ForegroundColor Red
+    Write-Host "ERROR: -Warp is supported for 2 or 4 players only. The pads move with player count." -ForegroundColor Red
     exit 2
+}
+if ($Warp -and $Players -eq 4) {
+    Write-Host "WARNING: the 4-player warp route is experimental - it has not been shown to reach the warp; a WARP: False result is expected as often as not." -ForegroundColor Yellow
 }
 
 # Resolve effective frame count.
