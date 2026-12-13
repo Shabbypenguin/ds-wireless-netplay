@@ -35,13 +35,15 @@ if ($Warp -and $Players -eq 4) {
 
 # Resolve effective frame count.
 if ($framesSupplied) {
-    if ($Frames -lt ($HostBeginFrame + 1500)) {
-        Write-Host "Frames $Frames leaves too little time after Begin (HostBeginFrame $HostBeginFrame). Use at least $($HostBeginFrame + 1500), or omit -Frames to use the default."
+    $minAfterBegin = 1500
+    if ($Warp) { $minAfterBegin = 5000 }
+    if ($Frames -lt ($HostBeginFrame + $minAfterBegin)) {
+        Write-Host "Frames $Frames leaves too little time after Begin (HostBeginFrame $HostBeginFrame). Use at least $($HostBeginFrame + $minAfterBegin), or omit -Frames to use the default."
         exit 1
     }
 } else {
-    if ($Warp -and $Players -eq 4) {
-        $Frames = $HostBeginFrame + 5000  # 4-player warp scripts run longer
+    if ($Warp) {
+        $Frames = $HostBeginFrame + 5000  # warp scripts run longer
     } else {
         $Frames = $HostBeginFrame + 2000
     }
