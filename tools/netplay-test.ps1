@@ -25,6 +25,12 @@ $framesSupplied = $PSBoundParameters.ContainsKey('Frames')
 
 if (-not (Test-Path $headless)) { Write-Host "missing $headless"; exit 1 }
 if (-not (Test-Path $Save)) { Write-Host "missing save $Save"; exit 1 }
+$saveItem = Get-Item $Save
+$savePath = (Resolve-Path $Save).Path
+Write-Host "save: $savePath $($saveItem.Length) bytes sha256=$((Get-FileHash -Algorithm SHA256 $Save).Hash) mtime=$($saveItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+if ($saveItem.LastWriteTime -gt (Get-Date).AddMinutes(-30)) {
+    Write-Host "WARNING: this save was modified recently - if it came from a previous run rather than the pristine seed, the join may fail with P2 scan count=0" -ForegroundColor Yellow
+}
 if ($Warp -and $Players -ne 2 -and $Players -ne 4) {
     Write-Host "ERROR: -Warp is supported for 2 or 4 players only. The pads move with player count." -ForegroundColor Red
     exit 2
