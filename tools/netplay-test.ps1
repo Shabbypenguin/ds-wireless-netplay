@@ -25,8 +25,8 @@ $framesSupplied = $PSBoundParameters.ContainsKey('Frames')
 
 if (-not (Test-Path $headless)) { Write-Host "missing $headless"; exit 1 }
 if (-not (Test-Path $Save)) { Write-Host "missing save $Save"; exit 1 }
-if ($Warp -and $Players -ne 2) {
-    Write-Host "ERROR: -Warp is verified for 2 players only. The pads move with player count." -ForegroundColor Red
+if ($Warp -and $Players -ne 2 -and $Players -ne 4) {
+    Write-Host "ERROR: -Warp is verified for 2 or 4 players only. The pads move with player count." -ForegroundColor Red
     exit 2
 }
 
@@ -37,7 +37,11 @@ if ($framesSupplied) {
         exit 1
     }
 } else {
-    $Frames = $HostBeginFrame + 2000
+    if ($Warp -and $Players -eq 4) {
+        $Frames = $HostBeginFrame + 5000  # 4-player warp scripts run longer
+    } else {
+        $Frames = $HostBeginFrame + 2000
+    }
 }
 
 # port from -Relay
@@ -87,11 +91,22 @@ Write-InputScript -Path $hostScript -Presses $hostPresses
 Write-InputScript -Path $joinerScript -Presses $joinerPresses
 
 if ($Warp) {
-    $hostScript   = Join-Path $root "tools\netplay-scripts\warp2p-green.txt"
-    $joinerScript = Join-Path $root "tools\netplay-scripts\warp2p-red.txt"
-    if (-not (Test-Path $hostScript) -or -not (Test-Path $joinerScript)) {
-        Write-Host "ERROR: -Warp scripts missing under tools\netplay-scripts\" -ForegroundColor Red
-        exit 2
+    if ($Players -eq 2) {
+        $hostScript   = Join-Path $root "tools\netplay-scripts\warp2p-green.txt"
+        $joinerScript = Join-Path $root "tools\netplay-scripts\warp2p-red.txt"
+        if (-not (Test-Path $hostScript) -or -not (Test-Path $joinerScript)) {
+            Write-Host "ERROR: -Warp scripts missing under tools\netplay-scripts\" -ForegroundColor Red
+            exit 2
+        }
+    } elseif ($Players -eq 4) {
+        $scriptP1 = Join-Path $root "tools\netplay-scripts\warp4p-p1.txt"
+        $scriptP2 = Join-Path $root "tools\netplay-scripts\warp4p-p2.txt"
+        $scriptP3 = Join-Path $root "tools\netplay-scripts\warp4p-p3.txt"
+        $scriptP4 = Join-Path $root "tools\netplay-scripts\warp4p-p4.txt"
+        if (-not (Test-Path $scriptP1) -or -not (Test-Path $scriptP2) -or -not (Test-Path $scriptP3) -or -not (Test-Path $scriptP4)) {
+            Write-Host "ERROR: -Warp 4-player script missing" -ForegroundColor Red
+            exit 2
+        }
     }
 }
 
@@ -106,7 +121,16 @@ for ($i = 1; $i -le $Players; $i++) {
     $saves[$i] = $sp
     $errs[$i] = Join-Path $work ("stderr_P" + $i + ".log")
     $outs[$i] = Join-Path $work ("stdout_P" + $i + ".log")
-    $scripts[$i] = if ($i -eq 1) { $hostScript } else { $joinerScript }
+    if ($Warp -and $Players -eq 2) {
+        $scripts[$i] = if ($i -eq 1) { $hostScript } else { $joinerScript }
+    } elseif ($Warp -and $Players -eq 4) {
+        if ($i -eq 1) { $scripts[$i] = $scriptP1 }
+        elseif ($i -eq 2) { $scripts[$i] = $scriptP2 }
+        elseif ($i -eq 3) { $scripts[$i] = $scriptP3 }
+        elseif ($i -eq 4) { $scripts[$i] = $scriptP4 }
+    } else {
+        $scripts[$i] = if ($i -eq 1) { $hostScript } else { $joinerScript }
+    }
 }
 
 # base env
