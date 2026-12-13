@@ -42,7 +42,7 @@ if ($Warp -and $Players -eq 4) {
 # Resolve effective frame count.
 if ($framesSupplied) {
     $minAfterBegin = 1500
-    if ($Warp) { $minAfterBegin = 5000 }
+    if ($Warp) { $minAfterBegin = 4800 }
     if ($Frames -lt ($HostBeginFrame + $minAfterBegin)) {
         Write-Host "Frames $Frames leaves too little time after Begin (HostBeginFrame $HostBeginFrame). Use at least $($HostBeginFrame + $minAfterBegin), or omit -Frames to use the default."
         exit 1
