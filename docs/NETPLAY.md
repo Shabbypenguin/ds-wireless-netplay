@@ -9,7 +9,7 @@ connected through a small relay server. Nothing here needs players to share ROMs
 - Players find each other with a short **join code**. Nobody opens ports.
 - The game's own multiplayer runs unchanged: Create a group / Select group, colour select, stage select, play.
 - Bad network = the game slows down or waits; it never desyncs silently and never corrupts a save.
-- Windows first; the client code stays portable (Linux builds already work).
+- Windows first; the client code stays portable (Linux builds are supported in the code but are not verified here — see the README).
 
 Out of scope: play with real DS/DSi consoles, Download Play, spectators, matchmaking with strangers.
 
@@ -37,10 +37,11 @@ replace the wireless layer, not the game:
 - **Forward the wireless radio frames (MP frames) over the internet.** The framework already does this between
   copies on one PC (`runtime/src/local_wireless.cpp`). The DS protocol expects a reply inside the same frame
   (well under a millisecond), so it cannot survive internet latency. Fine on one PC, not online.
-- **Rollback.** Needs save states of the whole emulated machine every frame and re-simulation. Large effort and
-  unnecessary for a co-op game that already tolerates waiting.
 - **Every PC runs all four copies, only buttons are sent.** Every machine must then produce bit-identical results
   for the whole system, including things like the real-time clock; one difference breaks it with no way back.
+
+(Rollback, rejected above, was later implemented after all: an optional, group-latched mode built on
+savestates and re-simulation. See [ROLLBACK.md](ROLLBACK.md).)
 
 ## 3. What is already known about the game
 
@@ -49,7 +50,7 @@ recompiled build (same code).
 
 | Thing | Address / value |
 |---|---|
-| WM_Enable … WM_SetEntry | 0x0201F838 … 0x02020F68 (full table in `docs/netplay/wm_flow.md` on the project drive) |
+| WM_Enable … WM_SetEntry | 0x0201F838 … 0x02020F68 (full table recorded during development, kept outside this repository) |
 | WM_StartDataSharing / WM_StepDataSharing / WM_EndDataSharing | 0x020202D8 / 0x02020564 / 0x02020518 |
 | WM_GetSharedDataAddress (set layout: aidBitmap, receivedBitmap, data packed by AID) | 0x02020DA4 |
 | WM command blocks: 10 in a ring; a block is reused only once bit 15 of its first halfword is set | release check at 0x0201EC9C |
@@ -130,7 +131,7 @@ Not yet tested: 3–4 players, and joining/leaving at higher delays beyond the o
 
 ### 4.3 Network client (app)
 
-- One UDP socket to the relay (the relay address is a setting; the default is the project's public relay).
+- One UDP socket to the relay (the relay address is a setting; the default entry is a relay on this PC — see 4.5).
 - Packets: HELLO (protocol version, game build id, name), ROOM (create / join by code / seat list), STEP
   (seat, step, 56 bytes; each packet also repeats the last 8 steps, so one lost packet costs nothing), ROSTER,
   PING/PONG, CHAT, BYE.
@@ -164,7 +165,8 @@ play. CPU use is negligible.
   (for the group playing, or the one a new group would get), and **Leave room** (asks first if a group is playing).
 - The game's own menus do the rest: one player chooses Create a group, the others Join a group, and only see
   groups in their room. Pausing is off while online.
-- Room chat and moderation (kick, ban) are not built yet.
+- Room chat is built, as is removing a player (the room host can kick a seat; the relay keeps its own
+  address ban list).
 
 Passwords go to the relay as a hash, never in clear. It keeps friends out of each other's rooms; it is not strong
 security (UDP is unencrypted). Relays carry no game data, ROMs or saves, and use no Nintendo names or logos.
@@ -181,7 +183,7 @@ Each seat's ping is the 8th lowest of its last 10 answers (one spike does not ra
 the relay's pings from a receive thread, at once. There is no manual setting. If the network gets slower than the delay during play, the game slows down instead of
 breaking.
 
-### 4.7 Drops, reconnecting, desync check, chat (protocol 3)
+### 4.7 Drops, reconnecting, desync check, chat (added in protocol 3)
 
 - **Held, not broken:** when the next step needs a player's data that has not come, the app stops running frames
   (the game never sees a gap) and keeps drawing. A slow player shows "Waiting for <name>..."; one the relay has not
@@ -192,7 +194,7 @@ breaking.
 - **Giving up** (60 s, or Return to lobby): the host drops the player from the group, which the game handles as a
   DS going out of range (its own "communication error" / "connection lost"). A dropped player who comes back is
   told and its game ends the group too. Leave room still ends things at once.
-- **Desync check:** every 60 steps each console hashes about 800 blocks of main RAM known (from 2-, 3- and 4-player
+- **Desync check:** every 60 steps each console hashes 523 blocks of main RAM known (from 2-, 3- and 4-player
   test runs) to hold shared game state, in 64 regions, and sends them; 4 or more regions differing on 3 checks in a
   row warns the players and logs the step. Fewer differences are only logged (console-local memory the tests missed).
 - **Room chat** in the Online play window (relayed as program messages; no relay change), with join / leave notices
@@ -283,7 +285,7 @@ Tests (headless copies on one Linux machine, scripted buttons, emulated wireless
 Found on the way: a group closed with WM_SetEntry must stop taking players (a third player who joined after the
 host pressed Begin was stuck in the joining scene), and children need the parent's beacons (above).
 
-Later additions (protocol 2): room names, password hashes, a room list, relay-measured ping, automatic delay, the
+Later additions (first added in protocol 2): room names, password hashes, a room list, relay-measured ping, automatic delay, the
 Online play window (4.5, 4.6), and leaving: a player who leaves is dropped from the sets from the next unused step,
 and both consoles return cleanly to Create / Join (the WM status block must also be updated for END_MP,
 END_PARENT and RESET, or the game loops on RESET). Retested after these changes:
@@ -294,4 +296,5 @@ END_PARENT and RESET, or the game loops on RESET). Retested after these changes:
 | 3 | 6 | none | Identical on all three consoles (1,047 full sets) |
 | 2 | auto | none, via the window | Create locked room, wrong and right password, group to color select, leave mid-session: both back at Create / Join |
 
-Not done yet: a real internet test, the public relay, chat.
+Done since: real internet play through the project's public relay (protocol 5) and room chat. Still
+unsupported: joining a group that is already playing — join from a fresh lobby.
