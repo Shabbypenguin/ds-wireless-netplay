@@ -2358,6 +2358,7 @@ ntr::Runtime* g_rt = nullptr;
 std::array<RbSlot, 16> g_ring;
 bool g_rerun = false;
 uint32_t g_rerun_until = 0;
+RbInput g_rerun_input;  // live sample displaced at g_rerun_until, outside the rewound state
 uint64_t g_episode_us = 0;  // when the current rollback started
 static uint64_t now_us() {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -2421,13 +2422,17 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
         return false;
     }
     const uint32_t next = s.ds_step;  // the step the next frame calls
+    RbInput in = live;
     if (g_rerun && next >= g_rerun_until) {
+        // The input applied to step N is what a rollback to N replays. The host doesn't
+        // sample during catch-up, and this last step didn't reach its ring save yet.
+        in = g_rerun_input;
+        apply_input(in);
         g_rerun = false;
         s.rb_note_episode(double(now_us() - g_episode_us) / 1000.0);
     }
     if (!g_rerun) s.rb_settle();
     RbSlot& slot = g_ring[next % g_ring.size()];
-    RbInput in = live;
     if (g_rerun) {  // the input this frame had the first time
         if (slot.used && slot.step == next) in = slot.in;
         apply_input(in);
@@ -2441,6 +2446,7 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
             s.rb_target = UINT32_MAX;
             if (!g_rerun) {
                 g_rerun_until = next;
+                g_rerun_input = in;
                 g_episode_us = now_us();
             }
             g_rerun = true;
