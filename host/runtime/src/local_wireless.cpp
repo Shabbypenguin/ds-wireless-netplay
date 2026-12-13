@@ -236,6 +236,7 @@ bool process_alive(uint32_t pid, uint64_t recorded_create) {
 }  // namespace
 
 bool LocalWireless::open() {
+    if (std::getenv("NTR_NO_LOCAL_WIRELESS")) return false;
     mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Shared), kName);
     if (!mapping_) return false;
     shared_ = static_cast<Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));

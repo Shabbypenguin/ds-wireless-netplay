@@ -1,0 +1,67 @@
+From 57956f654b642c10360ed2b42e463c908128fc26 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Sun, 13 Dec 2026 16:15:20 -0500
+Subject: [PATCH] fix: NTR_NO_LOCAL_WIRELESS isolates Windows runs too;
+ initialise the SPI firmware address
+
+---
+ third_party/melonds-local.patch | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/third_party/melonds-local.patch b/third_party/melonds-local.patch
+index be1a683..c7453d7 100644
+--- a/third_party/melonds-local.patch
++++ b/third_party/melonds-local.patch
+@@ -6822,7 +6822,7 @@ index 87782d4..a80e55b 100644
+  
+      u16 Read();
+ diff --git a/third_party/melonDS/src/SPI.cpp b/third_party/melonDS/src/SPI.cpp
+-index 93cd17a..463b2e9 100644
++index 93cd17a..38a1ddf 100644
+ --- a/third_party/melonDS/src/SPI.cpp
+ +++ b/third_party/melonDS/src/SPI.cpp
+ @@ -32,6 +32,8 @@ namespace melonDS
+@@ -6834,7 +6834,15 @@ index 93cd17a..463b2e9 100644
+  
+  u16 CRC16(const u8* data, u32 len, u32 start)
+  {
+-@@ -483,6 +485,11 @@ void SPIHost::Reset()
++@@ -108,6 +110,7 @@ void FirmwareMem::Reset()
++     CurCmd = 0;
++     Data = 0;
++     StatusReg = 0x00;
+++    Addr = 0; // ntr-recomp: every command's first byte resets Addr too, so 0 is what an unaddressed state presents; keeps pre-command snapshots deterministic
++ }
++ 
++ void FirmwareMem::DoSavestate(Savestate* file)
++@@ -483,6 +486,11 @@ void SPIHost::Reset()
+      {
+          Devices[i]->Reset();
+      }
+@@ -6846,7 +6854,7 @@ index 93cd17a..463b2e9 100644
+  }
+  
+  void SPIHost::DoSavestate(Savestate* file)
+-@@ -498,8 +505,142 @@ void SPIHost::DoSavestate(Savestate* file)
++@@ -498,8 +506,142 @@ void SPIHost::DoSavestate(Savestate* file)
+  }
+  
+  
+@@ -6989,7 +6997,7 @@ index 93cd17a..463b2e9 100644
+      // turning it off should clear chipselect
+      // TODO: confirm on hardware. libnds expects this, though.
+      if ((Cnt & (1<<15)) && !(val & (1<<15)))
+-@@ -516,34 +657,86 @@ void SPIHost::WriteCnt(u16 val)
++@@ -516,34 +658,86 @@ void SPIHost::WriteCnt(u16 val)
+      Cnt = (Cnt & 0x0080) | (val & 0xCF03);
+      if (val & 0x0400) Log(LogLevel::Warn, "!! CRAPOED 16BIT SPI MODE\n");
+      if (Cnt & (1<<7)) Log(LogLevel::Warn, "!! CHANGING SPICNT DURING TRANSFER: %04X\n", val);
+@@ -7084,7 +7092,7 @@ index 93cd17a..463b2e9 100644
+  
+      Cnt |= (1<<7);
+  
+-@@ -562,6 +755,13 @@ void SPIHost::WriteData(u8 val)
++@@ -562,6 +756,13 @@ void SPIHost::WriteData(u8 val)
+      // SPI transfers one bit per cycle -> 8 cycles per byte
+      u32 delay = 8 * (8 << (Cnt & 0x3));
+      NDS.ScheduleEvent(Event_SPITransfer, false, delay, 0, 0);
