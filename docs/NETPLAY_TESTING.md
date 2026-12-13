@@ -23,6 +23,23 @@ gameplay, through a relay, and reports pass or fail. It exists because netplay b
 It is **not** part of `ctest`, because it requires game data. `ctest` must keep working
 on a machine with no ROM.
 
+## Always copy the seed save fresh
+
+**Never reuse a previous run's output save.** Copy the pristine seed
+(`build/release/netplay-seed/save_P1.sav`) fresh for every run. Measured: with that seed, five
+consecutive 60 fps / 9,000-frame rollback warp runs all join and warp (PASS 5/5).
+
+- **Do not run another diagnostic against the same save first.** A long render/state run
+  against the save you are about to test will itself advance it and produce this exact failure.
+  That is how it was just hit.
+- **Why it fails:** an advanced save shifts in-game menu timing, so both players select
+  **Create Group** before either issues a scan. `StartParent` and `StartScanEx` are separate
+  ROM commands, and the existing retry never runs because no scan was ever attempted.
+- **How to recognise it:** `P2 scan count=0` in the joiner log, both sides parent
+  (`DataSharing start ..., parent, delay 2`), `link frame 0` for the whole run, `joins=0`.
+- **Correct response:** re-run with a fresh seed copy. Do **not** widen a timeout — no retry,
+  timeout or protocol change can fix a scan that never started; the scan must actually start.
+
 ## Running it
 
 Two players against a local relay:
