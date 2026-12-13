@@ -44,9 +44,16 @@ struct Header {
 }  // namespace
 
 // The shared memory. Zero (as a new mapping is) is the empty state.
+// v2 name (-wireless-2): a v1 mapping may still exist in memory on a machine that ran an
+// older build, so the name (not a compat shim) is bumped to guarantee a v2 binary can never
+// misread a v1 layout. Adds pid_create to detect PID reuse. Mixed-build consequence (intended):
+// a v1 and a v2 binary on the same machine map different objects and will not see each other's
+// local wireless, so a mixed old/new two-instance test would silently fail to group; local
+// wireless is same-build testing only.
 struct LocalWireless::Shared {
     uint32_t claimed;       // slots taken by a running instance
     uint32_t pid[16];       // and its process, to free the slots of instances that quit without saying so
+    uint64_t pid_create[16]; // process creation time (Windows FILETIME ticks) to detect PID reuse
     uint32_t connected;     // instances in a multiplayer session (between MP_Begin and MP_End)
     uint32_t write_offset[2];
     uint32_t host;          // the instance that sent the last command
@@ -199,12 +206,30 @@ uint16_t LocalWireless::recv_replies(uint8_t* data, uint64_t timestamp, uint16_t
 #ifdef _WIN32
 
 namespace {
-const wchar_t* const kName = L"Local\\FourSwordsRecomp-wireless-1";
+const wchar_t* const kName = L"Local\\FourSwordsRecomp-wireless-2";
 
-bool process_alive(uint32_t pid) {
-    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+uint64_t process_create_time(HANDLE p) {
+    FILETIME create{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(p, &create, &exit, &kernel, &user)) return 0;
+    ULARGE_INTEGER v;
+    v.LowPart = create.dwLowDateTime;
+    v.HighPart = create.dwHighDateTime;
+    return v.QuadPart;
+}
+
+uint64_t current_process_create_time() {
+    return process_create_time(GetCurrentProcess());
+}
+
+bool process_alive(uint32_t pid, uint64_t recorded_create) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
     if (!p) return GetLastError() != ERROR_INVALID_PARAMETER;  // (no such process; access denied: it exists)
-    const bool alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    const bool running = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    bool alive = running;
+    if (alive && recorded_create != 0) {
+        const uint64_t ct = process_create_time(p);
+        if (ct != 0 && ct != recorded_create) alive = false;  // PID recycled by an unrelated process
+    }
     CloseHandle(p);
     return alive;
 }
@@ -227,15 +252,18 @@ bool LocalWireless::open() {
     // Take the first free slot; slots of instances that are gone are free.
     lock();
     for (int i = 0; i < 16; i++)
-        if ((shared_->claimed & (1u << i)) && !process_alive(shared_->pid[i])) {
+        if ((shared_->claimed & (1u << i)) && !process_alive(shared_->pid[i], shared_->pid_create[i])) {
             shared_->claimed &= ~(1u << i);
             shared_->connected &= ~(1u << i);
+            shared_->pid[i] = 0;
+            shared_->pid_create[i] = 0;
         }
     for (int i = 0; i < 16 && slot_ < 0; i++)
         if (!(shared_->claimed & (1u << i))) {
             slot_ = i;
             shared_->claimed |= 1u << i;
             shared_->pid[i] = GetCurrentProcessId();
+            shared_->pid_create[i] = current_process_create_time();
         }
     const uint32_t others = shared_->claimed & ~(slot_ >= 0 ? 1u << slot_ : 0u);
     unlock();
@@ -271,8 +299,9 @@ void LocalWireless::reset(int sem) {
 #else  // POSIX: shared memory object + named semaphores (the lock is a semaphore of count 1)
 
 namespace {
-const char* const kName = "/ntr-recomp-wireless-1";
-bool process_alive(uint32_t pid) { return pid != 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM); }
+const char* const kName = "/ntr-recomp-wireless-2";
+// PID reuse guard is Windows-only (GetProcessTimes); on POSIX this remains pid-only.
+bool process_alive(uint32_t pid, uint64_t /*recorded_create*/) { return pid != 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM); }
 sem_t* sem(void* p) { return static_cast<sem_t*>(p); }
 }  // namespace
 
@@ -302,15 +331,18 @@ bool LocalWireless::open() {
     }
     lock();
     for (int i = 0; i < 16; i++)
-        if ((shared_->claimed & (1u << i)) && !process_alive(shared_->pid[i])) {
+        if ((shared_->claimed & (1u << i)) && !process_alive(shared_->pid[i], shared_->pid_create[i])) {
             shared_->claimed &= ~(1u << i);
             shared_->connected &= ~(1u << i);
+            shared_->pid[i] = 0;
+            shared_->pid_create[i] = 0;
         }
     for (int i = 0; i < 16 && slot_ < 0; i++)
         if (!(shared_->claimed & (1u << i))) {
             slot_ = i;
             shared_->claimed |= 1u << i;
             shared_->pid[i] = uint32_t(::getpid());
+            shared_->pid_create[i] = 0;
         }
     const uint32_t others = shared_->claimed & ~(slot_ >= 0 ? 1u << slot_ : 0u);
     unlock();
