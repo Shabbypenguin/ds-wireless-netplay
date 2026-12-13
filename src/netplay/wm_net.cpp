@@ -81,7 +81,7 @@ constexpr BlockRun kDesyncBlocks[] = {
 };
 constexpr int kHashRegions = 64;
 constexpr uint32_t kHashEvery = 60;  // steps
-constexpr int kRbdbgMaxBlocks = 64;  // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
+constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
 
 // Excluded half-open byte ranges [begin, end) inside kDesyncBlocks. These hold proven per-console presentation
 // state written on branches gated by the local player AID (0x0212C4E4) while surrounding memory is shared sim state.
@@ -145,7 +145,7 @@ struct StateHash {
     std::vector<uint8_t> masked;
 };
 
-// TEMP DIAGNOSTIC: FSR_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
+// Diagnostic: FSR_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
 static uint32_t hash_every() {
     static const uint32_t v = [] {
         const char* e = std::getenv("FSR_NET_HASH_EVERY");
@@ -259,7 +259,7 @@ struct RemoteParent {
 static uint64_t step_wait_us = 0;
 static uint64_t outer_hold_us = 0;
 
-// TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): NtrCpu to dump blocks from for the desync check (set in desync_check).
+// Diagnostic (FSR_NET_RBDBG=1): NtrCpu to dump blocks from for the desync check (set in desync_check).
 static NtrCpu* rbdbg_cpu = nullptr;
 
 class Service {
@@ -1975,7 +1975,7 @@ public:
                 log_always("DESYNC with %s at step %u (this_seat=%d, %d of %d regions differ:%s, masked %d bytes differ, ds_delay=%d, rollback=%s)\n", seat_name(seat).c_str(), it->first, net.seat(),
                              diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
             }
-            // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
+            // Diagnostic (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
             if (diff) {
                 if (rbdbg_on()) {
                     const uint32_t step = it->first;
@@ -2009,7 +2009,7 @@ public:
                         }
                     }
                     if (truncated) log("rbdbgblk step %u truncated %d\n", step, undumped);
-                    // TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): dump all present seat payloads for the differing step.
+                    // Diagnostic (FSR_NET_RBDBG=1): dump all present seat payloads for the differing step.
                     auto sit = steps.find(step);
                     if (sit == steps.end()) {
                         log("rbdbgin step %u missing\n", step);
@@ -2363,7 +2363,7 @@ static uint64_t now_us() {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// TEMP DIAGNOSTIC (FSR_NET_RBDBG=1): is the rollback save/load round trip lossless?
+// Diagnostic (FSR_NET_RBDBG=1): is the rollback save/load round trip lossless?
 static bool rbdbg_on() { static const bool on = std::getenv("FSR_NET_RBDBG") != nullptr; return on; }
 
 static std::array<uint32_t, kHashRegions> rbdbg_hash_now(NtrCpu* c) {
@@ -2409,7 +2409,7 @@ static void apply_input(const RbInput& in) {
     else g_rt->release_touch();
 }
 
-// TEMP DIAGNOSTIC (FSR_NET_NODRAW_SKIP=1): draw replayed frames too.
+// Diagnostic (FSR_NET_NODRAW_SKIP=1): draw replayed frames too.
 static bool noskipdraw() { static const bool on = std::getenv("FSR_NET_NODRAW_SKIP") != nullptr; return on; }
 
 bool rollback_point(const RbInput& live, uint64_t& host_frame) {
