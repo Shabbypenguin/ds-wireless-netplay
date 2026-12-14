@@ -558,6 +558,7 @@ public:
     struct StepData {
         std::array<std::array<uint8_t, kPayloadSize>, kMaxAids> p{};
         uint16_t present = 0;
+        int delay = 0;  // ds_delay when this set was consumed; 0 = not consumed yet
     };
     std::map<uint32_t, StepData> steps;
     int state_timer = 0;
@@ -1146,11 +1147,17 @@ public:
                 // A player's payload revised after its rollback (see ds_step_call). Used already: roll back to it.
                 sd.p[aid] = pl;
                 note_real_payload(aid, pl);
-                if (int32_t(st + uint32_t(ds_delay)) < int32_t(ds_step)) {
+                // Judge "already used" against the delay this set was consumed at. A set consumed on a
+                // guess records it in `preds`; one consumed from real payloads records it in StepData.
+                // Falling back to ds_delay keeps the old behaviour for any set with neither.
+                auto pit = preds.find(st);
+                const int used_delay = sd.delay ? sd.delay
+                                     : (pit != preds.end() && pit->second.delay) ? pit->second.delay
+                                     : ds_delay;
+                if (int32_t(st + uint32_t(used_delay)) < int32_t(ds_step)) {
                     if (rb_mode() && st < rb_target) {
                         rb_target = st;
-                        auto dit = preds.find(st);
-                        rb_target_delay = (dit != preds.end() && dit->second.delay) ? dit->second.delay : ds_delay;
+                        rb_target_delay = used_delay;
                     }
                     else log("a payload for step %u changed after it was used (desync)\n", st);
                 }
@@ -2143,7 +2150,16 @@ public:
         wait_since = 0;
         // As the hardware: aidBitmap is the session's (StartDataSharing), receivedBitmap who sent; each AID's data
         // at its place among aidBitmap's bits (WM_GetSharedDataAddress).
-        const StepData& sd = steps[js];
+        StepData& sd = steps[js];
+        // Record the delay this set is consumed at. A later revision of the same set is then judged
+        // against this value instead of whatever ds_delay happens to be by then, so the rollback
+        // targeting stays correct even if the session delay ever moves.
+        if (!sd.delay) {
+            sd.delay = ds_delay;
+        } else if (sd.delay != ds_delay) {
+            log_always("step %u consumed at delay %d but the session delay is now %d; "
+                       "rollback targeting keeps the recorded value\n", js, sd.delay, ds_delay);
+        }
         write_set(c, set, need, sd);
         static FILE* trace = [] {
             const char* t = std::getenv("FSR_NET_SETS");
