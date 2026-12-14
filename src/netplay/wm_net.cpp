@@ -552,6 +552,20 @@ public:
     uint32_t ds_first_set = 0;   // the first set this console returns
     int ds_delay = 2;
     int menu_delay = 4;        // RTT-derived delay negotiated at admission and frozen for the session
+    // Rollback input-delay policy. 0 = today's behaviour (RTT-derived delay), 1 = latch 2 whenever
+    // the group runs rollback, 2 = benchmark the savestate cost at admission and latch 2 only if the
+    // machine can clearly keep up. Overridable with FSR_RB_DELAY for testing; the two builds ship
+    // with 1 and 2 as their compiled default.
+    static constexpr int kDefaultRbDelayPolicy = 2;
+    static int rb_delay_policy() {
+        static const int p = [] {
+            const char* e = std::getenv("FSR_RB_DELAY");
+            if (!e || !e[0]) return kDefaultRbDelayPolicy;
+            const int v = std::atoi(e);
+            return (v >= 0 && v <= 2) ? v : kDefaultRbDelayPolicy;
+        }();
+        return p;
+    }
     bool delay_latched = false;  // true once the session delay has been negotiated; never resampled afterwards
     uint16_t ds_aids = 0xF;
     std::vector<RosterChange> roster;
@@ -566,7 +580,32 @@ public:
     // ---------------------------------------------------------------------------------------------------------
     std::mt19937 rng{std::random_device{}()};
 
-    Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; }
+    Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; log_always("rollback delay policy: %s (FSR_RB_DELAY overrides)\n",
+               rb_delay_policy() == 1 ? "lowdelay" : rb_delay_policy() == 2 ? "measured" : "auto"); }
+
+    // The delay to latch for a group that is about to start DataSharing. `want_rollback` is the
+    // group's rollback mode (group_rollback), not rb_mode(): the latter needs ds_running, which is
+    // false at admission.
+    int latch_delay(bool want_rollback) {
+        switch (rb_delay_policy()) {
+        case 1:
+            return want_rollback ? 2 : auto_delay();
+        case 2: {
+            if (!want_rollback) return auto_delay();
+            // Savestate cost is the whole machine (~19 MB), so it barely changes between the lobby
+            // and gameplay. Twenty saves is ~150 ms of setup and predicts the steady-state cost.
+            const double ms = measure_save_ms(20);
+            const bool fast = ms > 0.0 && ms < kBdFastSaveMs * slow_scale();
+            log_always("rollback delay: savestate %.2f ms, %s -> delay %d\n",
+                       ms, fast ? "fast enough" : "too slow", fast ? 2 : auto_delay());
+            return fast ? 2 : auto_delay();
+        }
+        default:
+            return auto_delay();
+        }
+    }
+    static constexpr double kBdFastSaveMs = 4.0;
+    double measure_save_ms(int n);
 
     // The delay a group gets: the worst peer-to-peer round trip (for relay paths, seat_ping(a) + seat_ping(b);
     // for direct paths, direct_rtt(a, b)), converted to frames (ceil(rtt / 16.67 ms)) plus 1 frame for jitter,
@@ -1078,7 +1117,7 @@ public:
             }
         if (children.empty()) {
             if (!delay_latched) {
-                menu_delay = auto_delay();
+                menu_delay = latch_delay(group_rollback);
                 ds_delay = menu_delay;  // frozen for the DataSharing session
                 delay_latched = true;
                 log_always("delay latched at admission: %d (me=%d ping=%d, peer=%d ping=%d direct_rtt=%d)\n", ds_delay, net.seat(),
@@ -1345,6 +1384,14 @@ public:
     }
     void rb_slow(const char* why) {
         if (rb_too_slow || rb_slow_pending) return;
+        // With a 2-frame delay there is no slack to fall back to: switching rollback off here
+        // would leave every step waiting for real data, which is worse than hitches. Keep rollback
+        // on and let it cost what it costs.
+        if (ds_delay <= 2) {
+            static bool warned = false;
+            if (!warned) { warned = true; log_always("rollback: this PC is slow (%s) but the delay is 2, so rollback stays on\n", why); }
+            return;
+        }
         rb_slow_pending = true;
         log("rollback: this PC is too slow (%s, saving %.1f ms): turning rollback off\n", why, rb_save_ema_ms);
     }
@@ -2394,6 +2441,17 @@ void rollback_attach(ntr::Runtime* rt) {
     svc().rb_capable = rt && rt->states_supported();
     if (svc().rb_capable) rt->set_state_window(int(g_ring.size()) + 2);
 }
+double Service::measure_save_ms(int n) {
+    if (!g_rt || !g_rt->states_supported() || n <= 0) return 0.0;
+    ntr::Runtime::StatePtr st = g_rt->new_state();
+    if (!st) return 0.0;
+    const uint64_t t0 = now_us();
+    for (int i = 0; i < n; i++) {
+        g_rt->save_state(*st);
+    }
+    const uint64_t t1 = now_us();
+    return double(t1 - t0) / double(n) / 1000.0;
+}
 void set_direct(bool on) { svc().net.set_direct(on); }
 void set_rollback(bool on) {
     Service& s = svc();
@@ -2642,7 +2700,7 @@ bool on_ds_start(NtrCpu* c) {
             s.ds_delay = s.menu_delay;
             log_always("DataSharing start declined to retune delay (latched %d)\n", s.menu_delay);
         } else if (!s.children.empty()) {
-            s.menu_delay = s.auto_delay();  // children take the parent's (in its announcements)
+            s.menu_delay = s.latch_delay(s.group_rollback);  // children take the parent's (in its announcements)
             s.ds_delay = s.menu_delay;
             s.delay_latched = true;
             log_always("delay latched at DataSharing start: %d\n", s.ds_delay);
