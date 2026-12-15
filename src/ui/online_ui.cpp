@@ -6,6 +6,7 @@
 
 #include "imgui.h"
 #include "netplay/wm_net.hpp"
+#include "ui_theme.hpp"
 
 namespace kq9e {
 
@@ -143,20 +144,52 @@ void OnlineWindow::draw() {
         ImGui::End();
         return;
     }
-    // Your name
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Your name");
-    ImGui::SameLine(em * 6);
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::InputTextWithHint("##name", "Player", name_buf_, sizeof name_buf_)) {
-        settings_.player_name = name_buf_;
-        net::set_player_name(settings_.player_name);
-        save_();
+    // Identity & Relay section (bordered).
+    if (ImGui::BeginChild("##identity", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        ImGui::SeparatorText("Identity & Relay Server");
+        // Your name
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Your name");
+        ImGui::SameLine(em * 6);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::InputTextWithHint("##name", "Player", name_buf_, sizeof name_buf_)) {
+            settings_.player_name = name_buf_;
+            net::set_player_name(settings_.player_name);
+            save_();
+        }
+        draw_relays();
     }
-    draw_relays();
-    ImGui::Separator();
-    if (net::client().joined() || net::client().reconnecting()) draw_room();
-    else draw_browser();
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+
+    const bool in_room = net::client().joined() || net::client().reconnecting();
+    if (in_room) {
+        if (ImGui::BeginChild("##room", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            draw_room();
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+        ImGui::SeparatorText("Room Chat");
+        draw_chat();
+    } else {
+        if (ImGui::BeginChild("##browser", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ImGui::SeparatorText("Rooms on This Relay");
+            draw_browser();
+        }
+        ImGui::EndChild();
+    }
+
+    // Window chrome: compass emblem, four-colour rule under the title, corner brackets.
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 wpos = ImGui::GetWindowPos();
+        ImVec2 wsz = ImGui::GetWindowSize();
+        float title_h = ImGui::GetFrameHeight();
+        kq9e::draw_compass_emblem(dl, ImVec2(wpos.x + 14.f, wpos.y + title_h * 0.5f), 16.f);
+        kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+        kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+    }
     ImGui::End();
 }
 
@@ -306,7 +339,17 @@ void OnlineWindow::draw_room() {
             ImGui::PushID(s);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%d", s + 1);
+            {
+                static const ImU32 seat_cols[4] = { IM_COL32(0x38, 0xA8, 0x56, 255), IM_COL32(0xCF, 0x44, 0x3C, 255),
+                                                   IM_COL32(0x3C, 0x78, 0xD0, 255), IM_COL32(0x8C, 0x52, 0xC4, 255) };
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                const float r = 4.f;
+                kq9e::draw_gem(dl, ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r, seat_cols[s]);
+                ImGui::Dummy(ImVec2(r * 2.f + 4.f, ImGui::GetTextLineHeight()));
+                ImGui::SameLine();
+                ImGui::Text("%d", s + 1);
+            }
             ImGui::TableNextColumn();
             std::string n = c.seat_name(s).empty() ? "Player" : c.seat_name(s);
             if (s == c.seat()) n += " (you)";
@@ -341,6 +384,7 @@ void OnlineWindow::draw_room() {
                     ImGui::OpenPopup("Remove player?");
                 }
                 ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
                 if (ImGui::BeginPopupModal("Remove player?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
                     ImGui::Text("Remove %s from the room?", kick_name_.c_str());
                     ImGui::TextDisabled("They cannot come back to this room for 30 minutes.");
@@ -351,8 +395,17 @@ void OnlineWindow::draw_room() {
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                    {
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        ImVec2 wpos = ImGui::GetWindowPos();
+                        ImVec2 wsz = ImGui::GetWindowSize();
+                        float title_h = ImGui::GetFrameHeight();
+                        kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+                        kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+                    }
                     ImGui::EndPopup();
                 }
+                ImGui::PopStyleColor();
             }
             ImGui::PopID();
         }
@@ -382,8 +435,6 @@ void OnlineWindow::draw_room() {
     if (!playing)
         ImGui::TextDisabled("Start the game's multiplayer: one player chooses Create a group, the others Join a group.");
     ImGui::PopTextWrapPos();
-    ImGui::Separator();
-    draw_chat();
 }
 
 void OnlineWindow::draw_chat() {
@@ -395,7 +446,18 @@ void OnlineWindow::draw_chat() {
         for (const auto& l : lines) {
             if (l.system) ImGui::TextDisabled("%s", l.text.c_str());
             else {
-                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.f, 1.f), "%s:", l.who.c_str());
+                NetClient& c = net::client();
+                int seat = -1;
+                for (int s = 0; s < 4; s++) if (c.seat_name(s) == l.who) { seat = s; break; }
+                ImVec4 col(0.55f, 0.85f, 1.f, 1.f);
+                if (seat >= 0) {
+                    static const ImVec4 seat_cols[4] = { ImVec4(0x75 / 255.f, 0xD9 / 255.f, 0x8E / 255.f, 1.f),
+                                                         ImVec4(0xF2 / 255.f, 0x84 / 255.f, 0x7E / 255.f, 1.f),
+                                                         ImVec4(0x8C / 255.f, 0xC2 / 255.f, 0xFF / 255.f, 1.f),
+                                                         ImVec4(0xC4 / 255.f, 0x97 / 255.f, 0xF2 / 255.f, 1.f) };
+                    col = seat_cols[seat];
+                }
+                ImGui::TextColored(col, "%s:", l.who.c_str());
                 ImGui::SameLine();
                 ImGui::TextUnformatted(l.text.c_str());
             }
@@ -433,6 +495,7 @@ void OnlineWindow::draw_hold() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.4f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
     ImGui::SetNextWindowBgAlpha(0.92f);
     ImGui::Begin("##hold", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
@@ -442,7 +505,7 @@ void OnlineWindow::draw_hold() {
         ImGui::Text("Waiting for %s...", h.who.c_str());
         ImGui::TextDisabled("Their connection dropped. The game is paused for everyone until they are back.");
     } else {
-        ImGui::TextUnformatted("Connection to the relay lost. Reconnecting...");
+        ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x84 / 255.f, 0x7E / 255.f, 1.f), "Connection to the relay lost. Reconnecting...");
         ImGui::TextDisabled("The game is paused for everyone until this console is back.");
     }
     ImGui::PopTextWrapPos();
@@ -458,7 +521,14 @@ void OnlineWindow::draw_hold() {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(h.kind == net::HoldKind::Away ? "Stop waiting: the game's session ends for everyone (you stay in the room)."
                                                        : "Stop waiting: the game's session ends on this console.");
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 wpos = ImGui::GetWindowPos();
+        ImVec2 wsz = ImGui::GetWindowSize();
+        kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+    }
     ImGui::End();
+    ImGui::PopStyleColor();
 }
 
 void OnlineWindow::draw_popups() {
@@ -484,6 +554,7 @@ void OnlineWindow::draw_popups() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const ImVec2 mid(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f);
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (ImGui::BeginPopupModal("Create room", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::SetNextItemWidth(em * 14);
         ImGui::InputText("Room name", room_name_, sizeof room_name_);
@@ -498,9 +569,19 @@ void OnlineWindow::draw_popups() {
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 wpos = ImGui::GetWindowPos();
+            ImVec2 wsz = ImGui::GetWindowSize();
+            float title_h = ImGui::GetFrameHeight();
+            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+        }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleColor();
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (ImGui::BeginPopupModal("Room password", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("\"%s\" is locked.", join_room_.c_str());
         ImGui::SetNextItemWidth(em * 14);
@@ -516,9 +597,19 @@ void OnlineWindow::draw_popups() {
             join_room_.clear();
             ImGui::CloseCurrentPopup();
         }
+        {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 wpos = ImGui::GetWindowPos();
+            ImVec2 wsz = ImGui::GetWindowSize();
+            float title_h = ImGui::GetFrameHeight();
+            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+        }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleColor();
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (ImGui::BeginPopupModal("Relay", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::SetNextItemWidth(em * 14);
         ImGui::InputTextWithHint("Name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
@@ -552,9 +643,19 @@ void OnlineWindow::draw_popups() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 wpos = ImGui::GetWindowPos();
+            ImVec2 wsz = ImGui::GetWindowSize();
+            float title_h = ImGui::GetFrameHeight();
+            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+        }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleColor();
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (ImGui::BeginPopupModal("Leave room?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(em * 20);
         ImGui::TextUnformatted("A group is playing. Leaving ends the game's multiplayer session for everyone in it.");
@@ -565,8 +666,17 @@ void OnlineWindow::draw_popups() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Stay")) ImGui::CloseCurrentPopup();
+        {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 wpos = ImGui::GetWindowPos();
+            ImVec2 wsz = ImGui::GetWindowSize();
+            float title_h = ImGui::GetFrameHeight();
+            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+        }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleColor();
 }
 
 }  // namespace kq9e
