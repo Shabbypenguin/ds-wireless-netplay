@@ -800,7 +800,7 @@ void OnlineWindow::draw_chat() {
         checked_text_disabled("Vatti joined the room.");
         checked_text_disabled("Maple joined the room.");
         const char* speakers[] = {"Shabby", "Vatti", "Maple"};
-        const char* messages[] = {"Welcome! Everyone on the v0.2.0 build?", "Clean save ready. Chambers first.", "Right warp pad set now!"};
+        const char* messages[] = {"Welcome! Everyone on the v0.4.0 build?", "Clean save ready. Chambers first.", "Right warp pad set now!"};
         const ImVec4 colors[] = {ImVec4(.46f,.85f,.56f,1), ImVec4(.95f,.52f,.49f,1), ImVec4(.55f,.76f,1,1)};
         for (int i = 0; i < 3; ++i) { checked_text_colored(colors[i], "%s:", speakers[i]); ImGui::SameLine(); checked_text_wrapped("%s", messages[i]); }
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.95f,.45f,.45f,1));
