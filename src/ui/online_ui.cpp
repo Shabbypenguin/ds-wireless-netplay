@@ -171,11 +171,16 @@ int draw_seat_table(const std::vector<SeatRow>& rows, bool local_is_host) {
         if (row.away > 0) {
             checked_text_colored(ImVec4(1, .6f, .4f, 1), "away");
         } else if (row.ping >= 0) {
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui);
-            ImGui::PushFont(font_mono_small());
-            ImGui::SetWindowFontScale(.7f);
+            if (std::getenv("FSR_UI_SCENE")) {
+                static bool logged_ping_font = false;
+                if (!logged_ping_font) {
+                    logged_ping_font = true;
+                    std::fprintf(stderr, "ui-font-heights: body=%.1f mono=%.1f mono_small=%.1f\n",
+                                 ImGui::GetFontSize(), font_mono()->FontSize, font_mono_small()->FontSize);
+                }
+            }
+            ImGui::PushFont(font_mono());
             checked_text("%d ms", row.ping);
-            ImGui::SetWindowFontScale(1.f);
             ImGui::PopFont();
         } else {
             checked_text_disabled("...");
