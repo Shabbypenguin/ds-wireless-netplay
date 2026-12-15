@@ -1,6 +1,10 @@
 #include "net_client.hpp"
 #include "wm_net.hpp"
 
+#ifndef FSR_DEV_NET_SWITCHES
+#define FSR_DEV_NET_SWITCHES 1
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -71,18 +75,20 @@ bool NetClient::open(const std::string& host, uint16_t port) {
     freeaddrinfo(res);
     if (!new_socket()) return error_ = "cannot open a network socket", false;
     relay_ = host + ":" + ps;
+    last_recv_ms_ = now_ms();
+    open_ms_ = now_ms();
+#if FSR_DEV_NET_SWITCHES
     if (const char* l = std::getenv("FSR_NET_LAG_MS")) {
         lag_ms_ = std::atoi(l);
         if (const char* comma = std::strchr(l, ',')) jitter_ms_ = std::atoi(comma + 1);
     }
-    last_recv_ms_ = now_ms();
-    open_ms_ = now_ms();
     no_direct_ = std::getenv("FSR_NET_NO_DIRECT") != nullptr;
     if (std::getenv("FSR_NET_DIRECT")) allow_direct_ = true;  // testing (the app sets it from its settings)
     if (const char* b = std::getenv("FSR_NET_BLACKOUT")) {
         blackout_from_ = open_ms_ + uint64_t(std::atof(b) * 1000);
         if (const char* comma = std::strchr(b, ',')) blackout_to_ = blackout_from_ + uint64_t(std::atof(comma + 1) * 1000);
     }
+#endif
     return true;
 }
 

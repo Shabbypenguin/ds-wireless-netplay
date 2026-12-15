@@ -1,0 +1,82 @@
+From dfa464226dad1394150e0dbde537d95b50644e2a Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:44:24 -0500
+Subject: [PATCH] fix(netplay): no suppressed buttons on rollback replay; dev
+ switches gated
+
+Removes the delay-increase 'reconsume' workaround that zeroed newly pressed buttons on the
+first replayed frame when the negotiated delay was above two. Online play always honours
+the negotiated input delay. The test-only network switches sit behind FSR_DEV_NET_SWITCHES
+(default on; the packager turns it off).
+---
+ kq9e/kq9e_hooks.cpp | 27 ++++++++++++++++++---------
+ 1 file changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/kq9e/kq9e_hooks.cpp b/kq9e/kq9e_hooks.cpp
+index d450820..7218b43 100644
+--- a/kq9e/kq9e_hooks.cpp
++++ b/kq9e/kq9e_hooks.cpp
+@@ -13,6 +13,10 @@
+ #include "ntr/nitro.h"
+ #include "ntr/recomp.h"
+ 
++#ifndef FSR_DEV_NET_SWITCHES
++#define FSR_DEV_NET_SWITCHES 1
++#endif
++
+ namespace {
+ const kq9e::GameAddresses* g_addresses = &kq9e::kUsaGameAddresses;
+ 
+@@ -33,16 +37,24 @@ extern "C" void kq9e_arm7_irq_handler(NtrCpu* c) {
+ // moves both by D-2 frames.
+ namespace {
+ int input_delay() {
+-    if (const int nd = fsr::net::input_delay(); nd != 2) return nd;
++    const int nd = fsr::net::input_delay();
++    // Online sessions: always honour the negotiated delay (even 2). The env override
++    // is a local testing knob and must not leak into online play.
++    if (fsr::net::client().joined() || nd != 2) return nd;
++#if FSR_DEV_NET_SWITCHES
+     static const int d = [] {
+         const char* e = std::getenv("KQ9E_INPUT_DELAY");
+-        int v = e ? std::atoi(e) : 2;
++        if (!e) return 2;
++        int v = std::atoi(e);
+         if (v < 2) v = 2;
+         if (v > 12) v = 12;
+         if (v != 2) std::fprintf(stderr, "link: input delay %d frames\n", v);
+         return v;
+     }();
+     return d;
++#else
++    return 2;
++#endif
+ }
+ void guest_call(NtrCpu* c, uint32_t fn) { ntr_call(c, fn); }
+ }  // namespace
+@@ -96,11 +108,6 @@ extern "C" int kq9e_link_take_inputs(NtrCpu* c) {
+     const uint32_t frame = ntr_rd32(c, g_addresses->link_frame);
+     const int32_t cur_frame = int32_t(frame) - d - 1;
+     const uint32_t idx = uint32_t(cur_frame) & 0xF;
+-    // F4: a delay increase re-reads an older ring slot. Suppress edge synthesis on that frame so a
+-    // one-frame tap is not doubled (it may still be lost if it falls entirely in the re-read window).
+-    static int32_t last_frame = -1;
+-    const bool reconsume = (last_frame >= 0 && cur_frame < last_frame);
+-    last_frame = cur_frame;
+     static FILE* log = [] {
+         const char* t = std::getenv("KQ9E_LINK_LOG");
+         return t ? std::fopen(t, "w") : nullptr;
+@@ -115,9 +122,11 @@ extern "C" int kq9e_link_take_inputs(NtrCpu* c) {
+     for (uint32_t p = 0; p < 4; p++) {
+         // Frames before the session's first are "no buttons" (with delay 2 the first packets' history fills
+         // those slots with 0xC000; with more delay they would hold leftovers that differ between consoles).
+-        const bool before_start = int32_t(frame) - d - 1 < 0;
++        const bool before_start = cur_frame < 0;
+         const uint32_t now = before_start ? 0 : ntr_rd16(c, g_addresses->input_ring + p * 0x20 + idx * 2) & 0x1FFF;
+-        const uint32_t trig = (reconsume || int32_t(frame) < 8) ? 0 : (now & ~ntr_rd16(c, g_addresses->pad_now + p * 2)) & 0xFFFF;
++        // Warmup only: the first few frames have no valid prior state. Do NOT suppress on rollback replay
++        // (cur_frame can go backwards) — delay is frozen per session and pad_now is rolled back in RAM.
++        const uint32_t trig = (int32_t(frame) < 8) ? 0 : (now & ~ntr_rd16(c, g_addresses->pad_now + p * 2)) & 0xFFFF;
+         ntr_wr16(c, g_addresses->pad_trig + p * 2, trig);
+         ntr_wr16(c, g_addresses->pad_now + p * 2, now);
+     }

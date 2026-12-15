@@ -11,6 +11,10 @@
 // every console sends its payload for step k, and Step returns the full set for step k - N on every console.
 #include "wm_net.hpp"
 
+#ifndef FSR_DEV_NET_SWITCHES
+#define FSR_DEV_NET_SWITCHES 1
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstdarg>
@@ -1930,7 +1934,11 @@ public:
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
                 preds.empty() ? -1 : int(preds.begin()->first));
         // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
+#if FSR_DEV_NET_SWITCHES
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
+#else
+        static const long fake = -1;
+#endif
         if (fake >= 0 && ds_step >= uint32_t(fake))
             for (int i = 0; i < 8; i++) h.regions[size_t(i * 8)] ^= 0x5A5A5A5Au;
         pending_hashes[ds_step] = std::move(h);
@@ -2107,6 +2115,7 @@ public:
             for (int i = 0; i < kPayloadSize; i++) mine.p[aid][size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             mine.present |= uint16_t(1u << aid);
             note_real_payload(aid, mine.p[aid]);
+#if FSR_DEV_NET_SWITCHES
             // Research (FSR_NET_PAYLOADS=file): this console's payload every step, for rollback's prediction.
             static FILE* pf = std::getenv("FSR_NET_PAYLOADS") ? std::fopen(std::getenv("FSR_NET_PAYLOADS"), "w") : nullptr;
             if (pf) {
@@ -2114,6 +2123,7 @@ public:
                 for (int i = 0; i < kPayloadSize; i++) std::fprintf(pf, "%02x", mine.p[aid][size_t(i)]);
                 std::fprintf(pf, "\n");
             }
+#endif
             send_steps();
         }
         const int32_t j = int32_t(ds_step) - ds_delay;
@@ -2610,11 +2620,16 @@ bool any_mod_mismatch() {
     return false;
 }
 
+#ifndef FSR_DEV_NET_SWITCHES
+#define FSR_DEV_NET_SWITCHES 1
+#endif
+
 void init_from_env() {
     static bool done = false;
     if (done) return;
     done = true;
     ntr::nitro::set_frame_hook(&on_frame);
+#if FSR_DEV_NET_SWITCHES
     // [MODS] Optional env override for automated mod-hash netplay testing.
     if (const char* mh = std::getenv("FSR_NET_MOD_HASH"); mh && mh[0]) {
         const uint64_t h = std::strtoull(mh, nullptr, 16);
@@ -2646,6 +2661,7 @@ void init_from_env() {
     if (!svc().net.open(host, port)) log_always("%s\n", svc().net.error().c_str());
     const char* pw = std::getenv("KQ9E_NET_PASS");
     svc().net.join(room, player_name(), pw ? pw : "", true);
+#endif
 }
 
 bool on_pxi_send(NtrCpu* c) {

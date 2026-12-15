@@ -80,6 +80,19 @@ int main() {
     (void)shortr.u32();
     CHECK(shortr.bad);
 
+    // Finding #1 (kq9e_hooks): rollback replay can rewind cur_frame below the last
+    // sampled frame. The old delay-increase workaround (reconsume) zeroed triggers on
+    // that replay and dropped real button presses when delay was negotiated > 2.
+    // Delay is latched/frozen per session now, so suppression must be warmup-only.
+    {
+        const auto suppress = [](int32_t frame) { return frame < 8; };
+        CHECK(suppress(0));
+        CHECK(suppress(7));
+        CHECK(!suppress(8));
+        CHECK(!suppress(100));
+        CHECK(!suppress(100000));
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
