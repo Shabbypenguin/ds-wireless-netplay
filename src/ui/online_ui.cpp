@@ -220,6 +220,26 @@ void OnlineWindow::draw() {
     const bool in_room = net::client().joined() || net::client().reconnecting() ||
                          dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost";
     if (in_room) {
+        if (dev_scene_ == "online-connection-lost" || net::client().reconnecting()) {
+            const float ui = ui_scale();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0x26 / 255.f, 0x15 / 255.f, 0x18 / 255.f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
+            if (ImGui::BeginChild("##connlost", ImVec2(0, 30.f * ui), ImGuiChildFlags_Borders)) {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "Lost the relay: reconnecting...");
+                const char* tag = "UDP :27400";
+                ImGui::PushFont(font_mono());
+                const float tw = ImGui::CalcTextSize(tag).x;
+                ImGui::PopFont();
+                ImGui::SameLine(ImGui::GetWindowWidth() - tw - ImGui::GetStyle().WindowPadding.x);
+                ImGui::PushFont(font_mono());
+                ImGui::TextDisabled("%s", tag);
+                ImGui::PopFont();
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor(2);
+            ImGui::Spacing();
+        }
         ImGui::BeginChild("##room-panel", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
         draw_room();
         ImGui::EndChild();
@@ -252,7 +272,14 @@ void OnlineWindow::draw_relays() {
     const float add_width = ImGui::CalcTextSize("Add").x + ImGui::GetStyle().FramePadding.x * 2.f;
     const float edit_width = ImGui::CalcTextSize("Edit").x + ImGui::GetStyle().FramePadding.x * 2.f;
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - add_width - edit_width - spacing * 2.f);
-    if (ImGui::BeginCombo("##relay", relay_label(settings_.relays[size_t(idx)]).c_str())) {
+    std::string relay_preview = relay_label(settings_.relays[size_t(idx)]);
+    {
+        const float combo_w = ImGui::GetContentRegionAvail().x - add_width - edit_width - spacing * 2.f;
+        const float arrow_w = ImGui::GetFrameHeight();
+        while (!relay_preview.empty() && ImGui::CalcTextSize(relay_preview.c_str()).x > combo_w - arrow_w - 8.f * ui_scale()) relay_preview.pop_back();
+        if (relay_preview != relay_label(settings_.relays[size_t(idx)])) relay_preview += "...";
+    }
+    if (ImGui::BeginCombo("##relay", relay_preview.c_str())) {
         for (int i = 0; i < int(settings_.relays.size()); i++)
             if (ImGui::Selectable(relay_label(settings_.relays[size_t(i)]).c_str(), i == idx)) use_relay(i);
         ImGui::EndCombo();
@@ -288,20 +315,39 @@ void OnlineWindow::draw_browser() {
     if (dev_scene_.rfind("online-", 0) == 0) {
         ImGui::TextDisabled("Rooms on this relay (double-click a room or select and click Join):");
         if (ImGui::BeginTable("dev-rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY, ImVec2(0, em * 11))) {
-            ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2);
-            ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch, 1.5f);
-            ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 4);
-            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+            ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2.4f);
+            ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 5.0f);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.6f);
             ImGui::TableHeadersRow();
             const char* rooms[] = {"Chambers Run", "Death Mountain 100%", "Realm of Memories"};
             const char* hosts[] = {"Shabby", "VaatiSlayer", "ZeldaDSi"};
             const char* statuses[] = {"Open", "Locked", "Open, playing"};
             for (int i = 0; i < 3; ++i) {
                 ImGui::TableNextRow(); ImGui::TableNextColumn();
-                ImGui::Selectable(rooms[i], i == 0, ImGuiSelectableFlags_SpanAllColumns);
+                {
+                    const float avail = ImGui::GetContentRegionAvail().x;
+                    std::string r = rooms[i];
+                    if (ImGui::CalcTextSize(r.c_str()).x > avail) {
+                        while (!r.empty() && ImGui::CalcTextSize((r + "...").c_str()).x > avail) r.pop_back();
+                        r += "...";
+                    }
+                    ImGui::Selectable(r.c_str(), i == 0, ImGuiSelectableFlags_SpanAllColumns);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rooms[i]);
+                }
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(hosts[i]);
                 ImGui::TableNextColumn(); ImGui::PushFont(font_mono()); ImGui::Text("%d/4", i == 2 ? 4 : i == 1 ? 2 : 3); ImGui::PopFont();
-                ImGui::TableNextColumn(); ImGui::TextDisabled("%s", statuses[i]);
+                ImGui::TableNextColumn();
+                {
+                    const float avail = ImGui::GetContentRegionAvail().x;
+                    std::string st = statuses[i];
+                    if (ImGui::CalcTextSize(st.c_str()).x > avail) {
+                        while (!st.empty() && ImGui::CalcTextSize((st + "...").c_str()).x > avail) st.pop_back();
+                        st += "...";
+                    }
+                    ImGui::TextDisabled("%s", st.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", statuses[i]);
+                }
             }
             ImGui::EndTable();
         }
@@ -333,10 +379,10 @@ void OnlineWindow::draw_browser() {
                                               : "Rooms on this relay:");
     if (ImGui::BeginTable("rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                           ImVec2(0, em * 11))) {
-        ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+        ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2.4f);
         ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch, 1.4f);
-        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
-        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 5.0f);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.6f);
         ImGui::PushFont(font_heading_small());
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.89f,.76f,.39f,1));
         ImGui::TableHeadersRow();
@@ -432,7 +478,7 @@ void OnlineWindow::draw_room() {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImVec2 p = ImGui::GetCursorScreenPos();
-                draw_gem(ImGui::GetWindowDrawList(), ImVec2(p.x + 6.f * ui, p.y + ImGui::GetTextLineHeight() * .5f), 5.f * ui, colors[i]);
+                draw_gem(ImGui::GetWindowDrawList(), ImVec2(p.x + 5.f * ui, p.y + ImGui::GetTextLineHeight() * .5f), 5.f * ui, colors[i]);
                 ImGui::Dummy(ImVec2(12.f * ui, ImGui::GetTextLineHeight()));
                 ImGui::SameLine(); ImGui::PushFont(font_mono()); ImGui::Text("%d", i + 1); ImGui::PopFont();
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(names[i]);
@@ -490,7 +536,7 @@ void OnlineWindow::draw_room() {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 ImVec2 p = ImGui::GetCursorScreenPos();
                 const float r = 5.f * ui_scale();
-                kq9e::draw_gem(dl, ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r, seat_cols[s]);
+                kq9e::draw_gem(dl, ImVec2(p.x + r, p.y + (14.f * ui_scale())), r, seat_cols[s]);
                 ImGui::Dummy(ImVec2(r * 2.f + 4.f, ImGui::GetTextLineHeight()));
                 ImGui::SameLine();
                 ImGui::Text("%d", s + 1);
@@ -498,16 +544,16 @@ void OnlineWindow::draw_room() {
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
             std::string base = c.seat_name(s).empty() ? "Player" : c.seat_name(s);
-            // [MODS] Flag peers with mismatched mod hashes right in the room roster.
             const bool mod_mismatch = (s != c.seat() && net::peer_mod_known(s) && !net::peer_mod_match(s));
             {
                 const float avail = ImGui::GetContentRegionAvail().x;
-                // Try "name (you)" with dim suffix; fall back to ellipsis.
                 std::string full = base;
                 if (s == c.seat()) full += " (you)";
                 if (s == c.host_seat()) full += " - room host";
                 if (mod_mismatch) full += " [mod mismatch]";
-                if (ImGui::CalcTextSize(full.c_str()).x <= avail) {
+                std::string with_you = base;
+                if (s == c.seat()) with_you += " (you)";
+                if (ImGui::CalcTextSize(with_you.c_str()).x <= avail) {
                     ImGui::TextUnformatted(base.c_str());
                     if (s == c.seat()) {
                         ImGui::SameLine(0.f, 4.f * ui_scale());
@@ -523,8 +569,11 @@ void OnlineWindow::draw_room() {
                         ImGui::SameLine(0.f, 4.f * ui_scale());
                         ImGui::TextColored(ImVec4(1.f, 0.55f, 0.35f, 1.f), "[mod mismatch]");
                     }
+                } else if (ImGui::CalcTextSize(base.c_str()).x <= avail) {
+                    ImGui::TextUnformatted(base.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", full.c_str());
                 } else {
-                    std::string t = full;
+                    std::string t = base;
                     while (!t.empty() && ImGui::CalcTextSize((t + "...").c_str()).x > avail) t.pop_back();
                     t += "...";
                     ImGui::TextUnformatted(t.c_str());
@@ -632,6 +681,9 @@ void OnlineWindow::draw_chat() {
         const char* messages[] = {"Welcome! Everyone on the v0.2.0 build?", "Yep, clean save ready. Heading to Chambers of Insight first.", "Standing on the right warp pad set now!"};
         const ImVec4 colors[] = {ImVec4(.46f,.85f,.56f,1), ImVec4(.95f,.52f,.49f,1), ImVec4(.55f,.76f,1,1)};
         for (int i = 0; i < 3; ++i) { ImGui::TextColored(colors[i], "%s:", speakers[i]); ImGui::SameLine(); ImGui::TextWrapped("%s", messages[i]); }
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.95f,.45f,.45f,1));
+        ImGui::TextWrapped("Connection to the relay lost. Reconnecting...");
+        ImGui::PopStyleColor();
         ImGui::EndChild();
         ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 4);
         ImGui::InputTextWithHint("##chat", "Say something", chat_buf_, sizeof chat_buf_);
@@ -691,27 +743,48 @@ void OnlineWindow::draw_chat() {
 void OnlineWindow::draw_hold() {
     if (dev_scene_ == "online-connection-lost") {
         const float em = ImGui::GetFontSize();
+        const float ui = ui_scale();
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
         ImGui::Begin("##dev-hold", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
-        ImGui::PushTextWrapPos(em * 22);
-        ImGui::TextColored(ImVec4(.95f,.52f,.49f,1), "Connection to the relay lost. Reconnecting...");
+        // red gem + heading
+        {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            kq9e::draw_gem(dl, ImVec2(p.x + 6.f * ui, p.y + 8.f * ui), 6.f * ui, IM_COL32(0xCF, 0x44, 0x3C, 255));
+        }
+        ImGui::SameLine();
+        ImGui::PushFont(font_heading());
+        ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "CONNECTION TO THE RELAY LOST. RECONNECTING...");
+        ImGui::PopFont();
+        ImGui::PushTextWrapPos(em * 24);
         ImGui::TextUnformatted("The game is paused for everyone until this console is back.");
         ImGui::PopTextWrapPos();
-        ImGui::PushFont(font_mono()); ImGui::Text("0:48"); ImGui::PopFont();
-        ImGui::SameLine(); ImGui::TextDisabled("then the group ends");
+        // boxed countdown row
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0x12 / 255.f, 0x16 / 255.f, 0x1F / 255.f, 1.f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0x4A / 255.f, 0x41 / 255.f, 0x2A / 255.f, 1.f));
+        if (ImGui::BeginChild("##cd", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ImGui::PushFont(font_mono());
+            ImGui::TextColored(ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f), "0:48");
+            ImGui::PopFont();
+            ImGui::SameLine();
+            ImGui::TextDisabled("then the group ends");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
         danger_button("Return to lobby"); ImGui::SameLine(); ImGui::TextDisabled("or hold Start (1.5s)");
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
             ImVec2 wsz = ImGui::GetWindowSize();
-            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y), IM_COL32(0xCF, 0x44, 0x3C, 255));
         }
         ImGui::End();
         ImGui::PopStyleColor();
         return;
     }
+
     const net::HoldInfo h = net::hold_info();
     if (h.kind != net::HoldKind::Away && h.kind != net::HoldKind::SelfLost) return;
     const float em = ImGui::GetFontSize();
