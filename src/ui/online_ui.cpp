@@ -94,7 +94,10 @@ void checked_text_unformatted(const char* text, const char* text_end = nullptr) 
 }
 
 void copy_to(char* dst, size_t n, const std::string& s) {
-    std::snprintf(dst, n, "%s", s.c_str());
+    if (!n) return;
+    const std::string safe = kq9e::truncate_utf8(s, n - 1);
+    std::memcpy(dst, safe.data(), safe.size());
+    dst[safe.size()] = '\0';
 }
 std::string relay_label(const Settings::Relay& r) {
     return (r.name.empty() ? r.host : r.name) + "  (" + r.host + ":" + std::to_string(r.port) + ")";
@@ -159,7 +162,7 @@ int draw_seat_table(const std::vector<SeatRow>& rows, bool local_is_host) {
         } else {
             std::string shortened = full;
             while (!shortened.empty() && ImGui::CalcTextSize((shortened + "...").c_str()).x > avail)
-                shortened.pop_back();
+                shortened = kq9e::truncate_utf8(shortened, shortened.size() - 1);
             shortened += "...";
             checked_text_unformatted(shortened.c_str());
             if (ImGui::IsItemHovered())
@@ -278,7 +281,7 @@ void OnlineWindow::dev_scene(const char* scene) {
     if (settings_.relays.empty()) settings_.relays = Settings().relays;
     if (!real_seat_scene && !net::client().is_open() && !settings_.relays.empty()) {
         settings_.relay_index = 0;
-        net::client().open(settings_.relays.front().host, settings_.relays.front().port);
+        use_relay(0);
     }
     if (dev_scene_ == "online-create-room-dialog") want_create_ = true;
     if (dev_scene_ == "online-password-dialog") { want_password_ = true; join_room_ = "Death Mountain 100%"; }
@@ -295,9 +298,18 @@ void OnlineWindow::use_relay(int index) {
         save_();
     }
     if (c.is_open() && c.relay() == r.host + ":" + std::to_string(r.port)) return;
+    attempted_relay_ = r.host + ":" + std::to_string(r.port);
+    relay_open_failed_ = false;
     if (!c.open(r.host, r.port)) notify_("Relay: " + c.error());
-    selected_room_ = -1;
+    relay_open_failed_ = !c.is_open();
+    clear_selected_room();
     last_list_ms_ = 0;
+}
+
+void OnlineWindow::clear_selected_room() {
+    selected_room_ = -1;
+    selected_room_name_.clear();
+    selected_room_host_.clear();
 }
 
 void OnlineWindow::menu_items() {
@@ -419,7 +431,6 @@ void OnlineWindow::draw() {
     if (!begin_themed_window("Online play###online", "ONLINE PLAY", &open, ImVec2(window_width, 695.f * ui),
                              ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoTitleBar,
                              ("Protocol " + std::to_string(net::kProtocol)).c_str())) {
-        end_themed_window();
         return;
     }
     window_pos_ = ImGui::GetWindowPos();
@@ -519,12 +530,23 @@ void OnlineWindow::draw_relays() {
     {
         const float combo_w = ImGui::GetContentRegionAvail().x - add_width - edit_width - spacing * 2.f;
         const float arrow_w = ImGui::GetFrameHeight();
-        while (!relay_preview.empty() && ImGui::CalcTextSize(relay_preview.c_str()).x > combo_w - arrow_w - 8.f * ui_scale()) relay_preview.pop_back();
+        while (!relay_preview.empty() && ImGui::CalcTextSize(relay_preview.c_str()).x > combo_w - arrow_w - 8.f * ui_scale())
+            relay_preview = kq9e::truncate_utf8(relay_preview, relay_preview.size() - 1);
         if (relay_preview != relay_label(settings_.relays[size_t(idx)])) relay_preview += "...";
     }
     if (ImGui::BeginCombo("##relay", relay_preview.c_str())) {
-        for (int i = 0; i < int(settings_.relays.size()); i++)
-            if (ImGui::Selectable(relay_label(settings_.relays[size_t(i)]).c_str(), i == idx)) use_relay(i);
+        for (int i = 0; i < int(settings_.relays.size()); i++) {
+            const std::string label = relay_label(settings_.relays[size_t(i)]);
+            ImGui::PushID(i);
+            if (ImGui::Selectable("##relay-choice", i == idx)) use_relay(i);
+            const ImVec2 item_min = ImGui::GetItemRectMin();
+            ImGui::GetWindowDrawList()->PushClipRect(item_min, ImGui::GetItemRectMax(), true);
+            ImGui::GetWindowDrawList()->AddText(ImVec2(item_min.x + 4.f, item_min.y + ImGui::GetStyle().FramePadding.y),
+                                                ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+            ImGui::GetWindowDrawList()->PopClipRect();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", label.c_str());
+            ImGui::PopID();
+        }
         ImGui::EndCombo();
     }
     ImGui::SameLine();
@@ -544,7 +566,18 @@ void OnlineWindow::draw_relays() {
         want_relay_ = true;
     }
     ImGui::EndDisabled();
-    if (dev_scene_.empty() && !c.is_open() && !in_room) use_relay(idx);
+    const Settings::Relay& relay = settings_.relays[size_t(idx)];
+    const std::string relay_key = relay.host + ":" + std::to_string(relay.port);
+    if (dev_scene_.empty() && !c.is_open() && !in_room && attempted_relay_ != relay_key)
+        use_relay(idx);
+    if (dev_scene_.empty() && relay_open_failed_) {
+        checked_text_colored(ImVec4(1.f, .55f, .4f, 1.f), "Relay resolution/connection failed.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Retry relay")) {
+            attempted_relay_.clear();
+            use_relay(idx);
+        }
+    }
 }
 
 void OnlineWindow::draw_browser() {
@@ -572,7 +605,8 @@ void OnlineWindow::draw_browser() {
                     const float avail = ImGui::GetContentRegionAvail().x;
                     std::string r = rooms[i];
                     if (ImGui::CalcTextSize(r.c_str()).x > avail) {
-                        while (!r.empty() && ImGui::CalcTextSize((r + "...").c_str()).x > avail) r.pop_back();
+                        while (!r.empty() && ImGui::CalcTextSize((r + "...").c_str()).x > avail)
+                            r = kq9e::truncate_utf8(r, r.size() - 1);
                         r += "...";
                     }
                     ImGui::Selectable(r.c_str(), i == 0, ImGuiSelectableFlags_SpanAllColumns);
@@ -585,7 +619,8 @@ void OnlineWindow::draw_browser() {
                     const float avail = ImGui::GetContentRegionAvail().x;
                     std::string st = statuses[i];
                     if (ImGui::CalcTextSize(st.c_str()).x > avail) {
-                        while (!st.empty() && ImGui::CalcTextSize((st + "...").c_str()).x > avail) st.pop_back();
+                        while (!st.empty() && ImGui::CalcTextSize((st + "...").c_str()).x > avail)
+                            st = kq9e::truncate_utf8(st, st.size() - 1);
                         st += "...";
                     }
                     checked_text_disabled("%s", st.c_str());
@@ -616,6 +651,13 @@ void OnlineWindow::draw_browser() {
     }
 
     const auto& rooms = c.rooms();
+    if (selected_room_ >= 0) {
+        const auto found = std::find_if(rooms.begin(), rooms.end(), [&](const net::RoomInfo& room) {
+            return room.name == selected_room_name_ && room.host == selected_room_host_;
+        });
+        if (found == rooms.end()) clear_selected_room();
+        else selected_room_ = int(found - rooms.begin());
+    }
     const bool heard = c.rooms_time_ms() != 0 && t - c.rooms_time_ms() < 10000;
     checked_text_disabled("%s", !c.is_open() ? "Relay not set." : !heard ? (t - opened_ms_ > 4000 ? "No answer from the relay." : "Asking the relay...")
                               : rooms.empty() ? "No rooms yet: create one."
@@ -635,14 +677,27 @@ void OnlineWindow::draw_browser() {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::PushID(i);
-            if (ImGui::Selectable(r.name.c_str(), selected_room_ == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+            if (ImGui::Selectable("##room", selected_room_ == i,
+                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
                 selected_room_ = i;
+                selected_room_name_ = r.name;
+                selected_room_host_ = r.host;
                 if (ImGui::IsMouseDoubleClicked(0) && r.players < 4 && !net::offline_wireless_active()) {
                     join_room_ = r.name;
                     if (r.locked) want_password_ = true;
                     else c.join(r.name, net::player_name(), "", false);
                 }
             }
+            const ImVec2 room_min = ImGui::GetItemRectMin();
+            const ImVec2 room_max = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->PushClipRect(room_min, room_max, true);
+            std::string room_label = r.name;
+            const float room_width = std::max(0.f, room_max.x - room_min.x - 8.f);
+            while (!room_label.empty() && ImGui::CalcTextSize(room_label.c_str()).x > room_width)
+                room_label = kq9e::truncate_utf8(room_label, room_label.size() - 1);
+            ImGui::GetWindowDrawList()->AddText(ImVec2(room_min.x + 4.f, room_min.y + ImGui::GetStyle().FramePadding.y),
+                                               ImGui::GetColorU32(ImGuiCol_Text), room_label.c_str());
+            ImGui::GetWindowDrawList()->PopClipRect();
             ImGui::PopID();
             ImGui::TableNextColumn();
             checked_text_unformatted(r.host.c_str());
@@ -1095,7 +1150,7 @@ void OnlineWindow::draw_popups() {
     if (begin_themed_modal("Relay", "Relay", dev_modal)) {
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##relay-name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
+        ImGui::InputTextWithHint("##relay-name", "e.g. My relay", relay_name_, sizeof relay_name_);
         log_modal_item_width("Relay.Name");
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Address");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);

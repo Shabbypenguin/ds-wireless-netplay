@@ -35,11 +35,15 @@ private:
     void draw_chat();
     void draw_hold();
     void room_notices();
+    void clear_selected_room();
 
     Settings& settings_;
     std::function<void()> save_;
     std::function<void(const std::string&)> notify_;
     int selected_room_ = -1;
+    std::string selected_room_name_, selected_room_host_;
+    std::string attempted_relay_;
+    bool relay_open_failed_ = false;
     uint64_t last_list_ms_ = 0, opened_ms_ = 0;
     // popups
     bool want_create_ = false, want_password_ = false, want_relay_ = false, want_leave_ = false;
