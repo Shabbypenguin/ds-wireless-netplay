@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <vector>
 
 #include "imgui.h"
 #include "netplay/wm_net.hpp"
@@ -92,6 +93,114 @@ void copy_to(char* dst, size_t n, const std::string& s) {
 std::string relay_label(const Settings::Relay& r) {
     return (r.name.empty() ? r.host : r.name) + "  (" + r.host + ":" + std::to_string(r.port) + ")";
 }
+struct SeatRow {
+    int seat = 0;
+    std::string name;
+    int ping = -1;
+    int away = 0;
+    int direct_rtt = 0;
+    bool local = false;
+    bool host = false;
+    bool direct = false;
+    bool mismatch = false;
+};
+int draw_seat_table(const std::vector<SeatRow>& rows, bool local_is_host) {
+    const float em = ImGui::GetFontSize();
+    const float ui = ui_scale();
+    int kick_seat = -1;
+    if (!ImGui::BeginTable("seats", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        return kick_seat;
+    const float cell_pad = ImGui::GetStyle().CellPadding.x * 2.f;
+    ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, em * 2.f - cell_pad);
+    ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch, 1.f);
+    ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 5.f - cell_pad);
+    ImGui::TableSetupColumn("Link", ImGuiTableColumnFlags_WidthFixed, em * 5.f - cell_pad);
+    ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthFixed, em * 6.f - cell_pad);
+    ImGui::PushFont(font_heading_small());
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.89f, .76f, .39f, 1));
+    ImGui::TableHeadersRow();
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    for (const SeatRow& row : rows) {
+        ImGui::PushID(row.seat);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        static const ImU32 seat_cols[4] = {
+            IM_COL32(0x38, 0xA8, 0x56, 255), IM_COL32(0xCF, 0x44, 0x3C, 255),
+            IM_COL32(0x3C, 0x78, 0xD0, 255), IM_COL32(0x8C, 0x52, 0xC4, 255)};
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = 5.f * ui;
+        draw_gem(dl, ImVec2(p.x + r, p.y + 14.f * ui), r, seat_cols[row.seat & 3]);
+        ImGui::Dummy(ImVec2(r * 2.f + 4.f, ImGui::GetTextLineHeight()));
+        ImGui::SameLine();
+        checked_text("%d", row.seat + 1);
+
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        const std::string name = row.name.empty() ? "Player" : row.name;
+        const std::string full = name + (row.local ? " (you)" : "");
+        const float avail = ImGui::GetContentRegionAvail().x;
+        if (ImGui::CalcTextSize(full.c_str()).x <= avail) {
+            checked_text_unformatted(name.c_str());
+            if (row.local) {
+                ImGui::SameLine(0.f, 4.f * ui);
+                checked_text_disabled("(you)");
+            }
+            if (row.mismatch && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s [mod mismatch]", full.c_str());
+        } else {
+            std::string shortened = full;
+            while (!shortened.empty() && ImGui::CalcTextSize((shortened + "...").c_str()).x > avail)
+                shortened.pop_back();
+            shortened += "...";
+            checked_text_unformatted(shortened.c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s%s", full.c_str(), row.mismatch ? " [mod mismatch]" : "");
+        }
+
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        if (row.away > 0) {
+            checked_text_colored(ImVec4(1, .6f, .4f, 1), "away");
+        } else if (row.ping >= 0) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui);
+            ImGui::PushFont(font_mono_small());
+            ImGui::SetWindowFontScale(.7f);
+            checked_text("%d ms", row.ping);
+            ImGui::SetWindowFontScale(1.f);
+            ImGui::PopFont();
+        } else {
+            checked_text_disabled("...");
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Round trip to the relay.");
+
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        if (row.local) {
+            checked_text_disabled("—");
+        } else if (row.direct) {
+            checked_text_colored(ImVec4(.5f, .9f, .6f, 1), "direct");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Direct path round trip: %d ms.", row.direct_rtt);
+        } else {
+            checked_text_disabled("relay");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Packets to this player go through the relay.");
+        }
+
+        ImGui::TableNextColumn();
+        if (row.host) {
+            checked_text_disabled("Host");
+        } else if (local_is_host && !row.local && danger_button("Remove")) {
+            kick_seat = row.seat;
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+    return kick_seat;
+}
 bool begin_themed_modal(const char* id, const char* title, bool manual_backdrop = false) {
     const float ui = ui_scale();
     ImGui::SetNextWindowSize(ImVec2(293.f * ui, 0.f), ImGuiCond_Appearing);
@@ -142,13 +251,14 @@ void OnlineWindow::dev_scene(const char* scene) {
     if (s.size() > 7 && s.compare(s.size() - 7, 7, "-narrow") == 0) s.erase(s.size() - 7);
     dev_scene_ = s;
     open = true;
+    const bool real_seat_scene = dev_scene_ == "online-real-1p" || dev_scene_ == "online-real-3p";
     if (!name_loaded_) {
         copy_to(name_buf_, sizeof name_buf_, "Shabby");
         settings_.player_name = name_buf_;
         name_loaded_ = true;
     }
     if (settings_.relays.empty()) settings_.relays = Settings().relays;
-    if (!net::client().is_open() && !settings_.relays.empty()) {
+    if (!real_seat_scene && !net::client().is_open() && !settings_.relays.empty()) {
         settings_.relay_index = 0;
         net::client().open(settings_.relays.front().host, settings_.relays.front().port);
     }
@@ -317,8 +427,9 @@ void OnlineWindow::draw() {
 
     ImGui::Spacing();
 
+    const bool real_seat_scene = dev_scene_ == "online-real-1p" || dev_scene_ == "online-real-3p";
     const bool in_room = net::client().joined() || net::client().reconnecting() ||
-                         dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost";
+                         dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost" || real_seat_scene;
     if (in_room) {
         if (dev_scene_ == "online-connection-lost" || net::client().reconnecting()) {
             const float ui = ui_scale();
@@ -376,7 +487,8 @@ void OnlineWindow::draw_relays() {
     const int idx = std::clamp(settings_.relay_index, 0, int(settings_.relays.size()) - 1);
     NetClient& c = net::client();
     const bool in_room = (c.room_state() != NetClient::RoomState::None && c.room_state() != NetClient::RoomState::Refused) ||
-                         dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost";
+                         dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost" ||
+                         dev_scene_ == "online-real-1p" || dev_scene_ == "online-real-3p";
     ImGui::AlignTextToFramePadding();
     checked_text_unformatted("Relay");
     ImGui::SameLine(em * 6);
@@ -560,10 +672,8 @@ void OnlineWindow::draw_browser() {
 }
 
 void OnlineWindow::draw_room() {
-    const float em = ImGui::GetFontSize();
     NetClient& c = net::client();
     if (dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost") {
-        const float ui = ui_scale();
         const float leave_w = ImGui::CalcTextSize("Leave room").x + ImGui::GetStyle().FramePadding.x * 2.f;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX());
         ImGui::PushFont(font_heading());
@@ -574,43 +684,12 @@ void OnlineWindow::draw_room() {
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - leave_w);
         danger_button("Leave room");
         checked_text_disabled("Mods: %s", net::local_mod_summary().c_str());
-        if (ImGui::BeginTable("dev-seats", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, em * 2.8f);
-            ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 4.0f);
-            ImGui::TableSetupColumn("Link", ImGuiTableColumnFlags_WidthFixed, em * 4.2f);
-            ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthFixed, em * 5.0f);
-            ImGui::PushFont(font_heading_small());
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.89f,.76f,.39f,1));
-            ImGui::TableHeadersRow();
-            ImGui::PopStyleColor(); ImGui::PopFont();
-            const char* names[] = {"Shabby (you)", "Vatti", "Maple"};
-            const int pings[] = {18, 34, 22};
-            const ImU32 colors[] = {IM_COL32(56,168,86,255), IM_COL32(207,68,60,255), IM_COL32(60,120,208,255)};
-            for (int i = 0; i < 3; ++i) {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImVec2 p = ImGui::GetCursorScreenPos();
-                draw_gem(ImGui::GetWindowDrawList(), ImVec2(p.x + 5.f * ui, p.y + ImGui::GetTextLineHeight() * .5f), 5.f * ui, colors[i]);
-                ImGui::Dummy(ImVec2(12.f * ui, ImGui::GetTextLineHeight()));
-                ImGui::SameLine(); ImGui::PushFont(font_mono()); checked_text("%d", i + 1); ImGui::PopFont();
-                ImGui::TableNextColumn(); checked_text_unformatted(names[i]);
-                ImGui::TableNextColumn();
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui);
-                ImGui::PushFont(font_mono_small());
-                ImGui::SetWindowFontScale(.7f);
-                checked_text("%d ms", pings[i]);
-                ImGui::SetWindowFontScale(1.f);
-                ImGui::PopFont();
-                ImGui::TableNextColumn(); checked_text_colored(i == 2 ? ImVec4(.5f,.9f,.6f,1) : ImVec4(.58f,.55f,.48f,1), "%s", i == 2 ? "direct" : i == 1 ? "relay" : "—");
-                ImGui::TableNextColumn();
-                if (i == 0) checked_text_disabled("Host");
-                else {
-                    danger_button("Remove");
-                }
-            }
-            ImGui::EndTable();
-        }
+        const std::vector<SeatRow> rows = {
+            {0, "Shabby", 18, 0, 0, true, true, false, false},
+            {1, "Vatti", 34, 0, 0, false, false, false, false},
+            {2, "Maple", 22, 0, 0, false, false, true, false},
+        };
+        draw_seat_table(rows, true);
         ImGui::Separator();
         checked_text("Group playing: 3 players, input delay 2 frames (33 ms)");
         checked_text_wrapped("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
@@ -618,7 +697,8 @@ void OnlineWindow::draw_room() {
     }
     if (c.reconnecting())
         checked_text_colored(ImVec4(1, 0.7f, 0.4f, 1), "Lost the relay: reconnecting...");
-    checked_text("Room \"%s\"", c.room().c_str());
+    const bool real_fixture = dev_scene_ == "online-real-1p" || dev_scene_ == "online-real-3p";
+    checked_text("Room \"%s\"", real_fixture ? "Shabby's room" : c.room().c_str());
     ImGui::SameLine();
     if (danger_button("Leave room")) {
         if (net::group_active()) want_leave_ = true;
@@ -632,137 +712,57 @@ void OnlineWindow::draw_room() {
                            "Mod mismatch: players whose mods differ cannot join the same group.");
         ImGui::PopTextWrapPos();
     }
-    const bool i_host = c.seat() == c.host_seat();
-    if (ImGui::BeginTable("seats", i_host ? 5 : 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, em * 2.8f);
-        ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch, 3.0f);
-        ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, em * 6.0f);
-        ImGui::TableSetupColumn("Link", ImGuiTableColumnFlags_WidthFixed, em * 6.0f);
-        if (i_host) ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthFixed, em * 6.0f);
-        ImGui::PushFont(font_heading_small());
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.89f,.76f,.39f,1));
-        ImGui::TableHeadersRow();
-        ImGui::PopStyleColor(); ImGui::PopFont();
+    std::vector<SeatRow> rows;
+    bool i_host = true;
+    if (real_fixture) {
+        if (dev_scene_ == "online-real-1p") {
+            rows.push_back({0, "Shabby", 40, 0, 0, true, true, false, false});
+        } else {
+            rows.push_back({0, "Shabby", 40, 0, 0, true, true, false, false});
+            rows.push_back({1, "Vatti", 34, 0, 0, false, false, false, false});
+            rows.push_back({2, "Maple", 22, 0, 22, false, false, true, false});
+        }
+    } else {
+        i_host = c.seat() == c.host_seat();
         for (int s = 0; s < 4; s++) {
             if (!(c.seat_mask() & (1u << s))) continue;
-            ImGui::PushID(s);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            {
-                static const ImU32 seat_cols[4] = { IM_COL32(0x38, 0xA8, 0x56, 255), IM_COL32(0xCF, 0x44, 0x3C, 255),
-                                                   IM_COL32(0x3C, 0x78, 0xD0, 255), IM_COL32(0x8C, 0x52, 0xC4, 255) };
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                ImVec2 p = ImGui::GetCursorScreenPos();
-                const float r = 5.f * ui_scale();
-                kq9e::draw_gem(dl, ImVec2(p.x + r, p.y + (14.f * ui_scale())), r, seat_cols[s]);
-                ImGui::Dummy(ImVec2(r * 2.f + 4.f, ImGui::GetTextLineHeight()));
-                ImGui::SameLine();
-                checked_text("%d", s + 1);
-            }
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            std::string base = c.seat_name(s).empty() ? "Player" : c.seat_name(s);
             const bool mod_mismatch = (s != c.seat() && net::peer_mod_known(s) && !net::peer_mod_match(s));
-            {
-                const float avail = ImGui::GetContentRegionAvail().x;
-                std::string full = base;
-                if (s == c.seat()) full += " (you)";
-                if (s == c.host_seat()) full += " - room host";
-                if (mod_mismatch) full += " [mod mismatch]";
-                std::string with_you = base;
-                if (s == c.seat()) with_you += " (you)";
-                if (ImGui::CalcTextSize(with_you.c_str()).x <= avail) {
-                    checked_text_unformatted(base.c_str());
-                    if (s == c.seat()) {
-                        ImGui::SameLine(0.f, 4.f * ui_scale());
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-                        checked_text_unformatted("(you)");
-                        ImGui::PopStyleColor();
-                    }
-                    if (s == c.host_seat()) {
-                        ImGui::SameLine(0.f, 4.f * ui_scale());
-                        checked_text_disabled("- room host");
-                    }
-                    if (mod_mismatch) {
-                        ImGui::SameLine(0.f, 4.f * ui_scale());
-                        checked_text_colored(ImVec4(1.f, 0.55f, 0.35f, 1.f), "[mod mismatch]");
-                    }
-                } else if (ImGui::CalcTextSize(base.c_str()).x <= avail) {
-                    checked_text_unformatted(base.c_str());
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", full.c_str());
-                } else {
-                    std::string t = base;
-                    while (!t.empty() && ImGui::CalcTextSize((t + "...").c_str()).x > avail) t.pop_back();
-                    t += "...";
-                    checked_text_unformatted(t.c_str());
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", full.c_str());
-                }
-            }
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            if (c.seat_away(s) > 0) checked_text_colored(ImVec4(1, 0.6f, 0.4f, 1), "away");
-            else if (c.seat_ping(s) >= 0) {
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui_scale());
-                ImGui::PushFont(font_mono_small());
-                ImGui::SetWindowFontScale(.7f);
-                checked_text("%d ms", c.seat_ping(s));
-                ImGui::SetWindowFontScale(1.f);
-                ImGui::PopFont();
-            }
-            else checked_text_disabled("...");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Round trip to the relay.");
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            if (s != c.seat()) {
-                if (c.direct(s)) {
-                    checked_text_colored(ImVec4(0.5f, 0.9f, 0.6f, 1), "direct");
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Your packets go straight to this player (round trip %d ms), not through the relay.",
-                                          c.direct_rtt(s));
-                } else {
-                    checked_text_disabled("relay");
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Packets to this player go through the relay (a direct path did not work,\n"
-                                          "or is still being tried).");
-                }
-            }
-            if (i_host) {
-                ImGui::TableNextColumn();
-                if (s != c.seat() && danger_button("Remove")) {
-                    kick_seat_ = s;
-                    kick_name_ = c.seat_name(s);
-                    ImGui::OpenPopup("Remove player?");
-                }
-                ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
-                if (begin_themed_modal("Remove player?", "Remove player?")) {
-                    ImGui::PushTextWrapPos(0);
-                    checked_text_wrapped("Remove %s from the room?", kick_name_.c_str());
-                    checked_text_wrapped("They cannot come back to this room for 30 minutes.");
-                    if (net::group_active()) checked_text_wrapped("The group playing now ends.");
-                    ImGui::PopTextWrapPos();
-                    if (ImGui::Button("Remove")) {
-                        net::client().kick(kick_seat_);
-                        ImGui::CloseCurrentPopup();
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-                    {
-                        ImDrawList* dl = ImGui::GetWindowDrawList();
-                        ImVec2 wpos = ImGui::GetWindowPos();
-                        ImVec2 wsz = ImGui::GetWindowSize();
-                        float title_h = ImGui::GetFrameHeight();
-                        kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
-                        kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
-                    }
-                    end_themed_modal();
-                }
-                ImGui::PopStyleColor();
-            }
-            ImGui::PopID();
+            rows.push_back({s, c.seat_name(s), c.seat_ping(s), c.seat_away(s), c.direct_rtt(s),
+                            s == c.seat(), s == c.host_seat(), c.direct(s), mod_mismatch});
         }
-        ImGui::EndTable();
+    }
+    const int kicked = draw_seat_table(rows, i_host);
+    if (kicked >= 0 && !real_fixture) {
+        kick_seat_ = kicked;
+        kick_name_ = c.seat_name(kicked);
+        ImGui::OpenPopup("Remove player?");
+    }
+    if (i_host && !real_fixture) {
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
+        if (begin_themed_modal("Remove player?", "Remove player?")) {
+            ImGui::PushTextWrapPos(0);
+            checked_text_wrapped("Remove %s from the room?", kick_name_.c_str());
+            checked_text_wrapped("They cannot come back to this room for 30 minutes.");
+            if (net::group_active()) checked_text_wrapped("The group playing now ends.");
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button("Remove")) {
+                net::client().kick(kick_seat_);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImVec2 wpos = ImGui::GetWindowPos();
+                ImVec2 wsz = ImGui::GetWindowSize();
+                float title_h = ImGui::GetFrameHeight();
+                kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
+                kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
+            }
+            end_themed_modal();
+        }
+        ImGui::PopStyleColor();
     }
     ImGui::Spacing();
     ImGui::PushTextWrapPos(0);
