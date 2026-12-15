@@ -146,7 +146,9 @@ void OnlineWindow::draw() {
     }
     // Identity & Relay section (bordered).
     if (ImGui::BeginChild("##identity", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        ImGui::PushFont(kq9e::font_heading());
         ImGui::SeparatorText("Identity & Relay Server");
+        ImGui::PopFont();
         // Your name
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Your name");
@@ -170,11 +172,15 @@ void OnlineWindow::draw() {
         }
         ImGui::EndChild();
         ImGui::Spacing();
+        ImGui::PushFont(kq9e::font_heading());
         ImGui::SeparatorText("Room Chat");
+        ImGui::PopFont();
         draw_chat();
     } else {
         if (ImGui::BeginChild("##browser", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ImGui::PushFont(kq9e::font_heading());
             ImGui::SeparatorText("Rooms on This Relay");
+            ImGui::PopFont();
             draw_browser();
         }
         ImGui::EndChild();
