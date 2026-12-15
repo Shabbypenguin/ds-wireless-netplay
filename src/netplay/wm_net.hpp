@@ -59,7 +59,6 @@ bool net_log_enabled();
 
 // [MODS] Mod compatibility verification across netplay rooms and groups.
 void set_game_region(const char* game_code);
-void set_game_language(uint8_t language);
 void set_mod_info(uint64_t hash, const std::string& summary);
 uint64_t local_mod_hash();
 const std::string& local_mod_summary();

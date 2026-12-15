@@ -4,6 +4,8 @@ param(
     [string]$Password = "",
     [int]$Players = 2,
     [int]$Frames = 0,
+    [ValidateRange(0, 5)] [int]$LangP1 = 0,
+    [ValidateRange(0, 5)] [int]$LangP2 = 0,
     [int]$StaggerSeconds = 3,
     [int]$HostBeginFrame = 4200,
     [Parameter(Mandatory=$true)] [string]$Save,
@@ -190,6 +192,8 @@ try {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         foreach ($k in $baseEnv.Keys) { $psi.EnvironmentVariables[$k] = [string]$baseEnv[$k] }
+        $language = if ($i -eq 1) { $LangP1 } elseif ($i -eq 2) { $LangP2 } else { 0 }
+        if ($language -gt 0) { $psi.EnvironmentVariables["FSR_LANGUAGE"] = "$language" }
         $psi.EnvironmentVariables["KQ9E_NET"] = "$Relay/$Room/P$i"
         $psi.EnvironmentVariables["KQ9E_NET_PASS"] = $Password
         $psi.EnvironmentVariables["FSR_NET_LOG"] = "1"
@@ -331,6 +335,7 @@ try {
     Write-Host ""
     Write-Host "Run folder: $work"
     Write-Host "Frames: $Frames"
+    Write-Host "Languages: P1=$(if ($LangP1 -gt 0) { $LangP1 } else { 'inherited/default' }) P2=$(if ($Players -ge 2 -and $LangP2 -gt 0) { $LangP2 } elseif ($Players -ge 2) { 'inherited/default' } else { 'n/a' })"
     Write-Host "HostBeginFrame: $HostBeginFrame"
     Write-Host "Rollback: $(if ($Rollback) { 'yes' } else { 'no' })"
     Write-Host "ShotEvery: $ShotEvery"
