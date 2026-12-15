@@ -28,6 +28,12 @@ std::vector<TextBoundRecord> g_text_bounds;
 ImVec2 g_online_content_min, g_online_content_max;
 ImVec2 g_online_window_size;
 
+void log_modal_item_width(const char* label) {
+    if (!std::getenv("FSR_UI_SCENE")) return;
+    const ImVec2 sz = ImGui::GetItemRectSize();
+    std::fprintf(stderr, "ui-modal-item: %s w=%.1f h=%.1f\n", label, sz.x, sz.y);
+}
+
 void record_text_item() {
     if (!g_check_text_bounds) return;
     ++g_text_item_count;
@@ -203,7 +209,14 @@ int draw_seat_table(const std::vector<SeatRow>& rows, bool local_is_host) {
 }
 bool begin_themed_modal(const char* id, const char* title, bool manual_backdrop = false) {
     const float ui = ui_scale();
-    ImGui::SetNextWindowSize(ImVec2(293.f * ui, 0.f), ImGuiCond_Appearing);
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float margin = 24.f * ui;
+    const float max_w = std::max(100.f * ui, vp->Size.x - margin);
+    const float w = std::clamp(293.f * ui, 100.f * ui, max_w);
+    // Fixed width (clamped to viewport) + auto height: prevents AlwaysAutoResize
+    // from collapsing to the label width when inputs use SetNextItemWidth(-1).
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.f), ImVec2(w, FLT_MAX));
+    ImGui::SetNextWindowSize(ImVec2(w, 0.f), ImGuiCond_Appearing);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * ui, 14.f * ui));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
@@ -738,7 +751,8 @@ void OnlineWindow::draw_room() {
         ImGui::OpenPopup("Remove player?");
     }
     if (i_host && !real_fixture) {
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        const ImVec2 mid(window_pos_.x + window_size_.x * 0.5f, window_pos_.y + window_size_.y * 0.5f);
+        ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
         if (begin_themed_modal("Remove player?", "Remove player?")) {
             ImGui::PushTextWrapPos(0);
@@ -1012,9 +1026,11 @@ void OnlineWindow::draw_popups() {
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Room name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##room-name", room_name_, sizeof room_name_);
+        log_modal_item_width("CreateRoom.RoomName");
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Password");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##room-password", "none (open room)", password_, sizeof password_, ImGuiInputTextFlags_Password);
+        log_modal_item_width("CreateRoom.Password");
         ImGui::PushTextWrapPos(0);
         checked_text_disabled("Up to 4 players. Same build and matching mods required.");
         ImGui::PopTextWrapPos();
@@ -1050,6 +1066,7 @@ void OnlineWindow::draw_popups() {
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         const bool enter = ImGui::InputText("##password", password_, sizeof password_,
                                             ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        log_modal_item_width("RoomPassword.Password");
         if (primary_button("Join") || enter) {
             c.join(join_room_, net::player_name(), password_, false);
             ImGui::CloseCurrentPopup();
@@ -1074,12 +1091,15 @@ void OnlineWindow::draw_popups() {
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##relay-name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
+        log_modal_item_width("Relay.Name");
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Address");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##relay-host", "host name or IP", relay_host_, sizeof relay_host_);
+        log_modal_item_width("Relay.Address");
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Port");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputInt("##relay-port", &relay_port_, 0);
+        log_modal_item_width("Relay.Port");
         relay_port_ = std::clamp(relay_port_, 1, 65535);
         ImGui::BeginDisabled(relay_host_[0] == 0);
         if (primary_button("Save")) {
