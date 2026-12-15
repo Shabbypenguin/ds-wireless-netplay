@@ -39,6 +39,7 @@
 #include "protocol.hpp"
 #include "region_compat.hpp"
 #include "../kq9e_hooks.hpp"
+#include "desync_blocks.hpp"
 
 namespace fsr::net {
 
@@ -83,15 +84,10 @@ constexpr uint32_t kBssTemplate[] = {
 
 // The desync check: these blocks of main RAM (game state, the same on every console) are hashed every second, in
 // kHashRegions groups; consoles compare.
-struct BlockRun {
-    uint16_t first, count;
-};
-constexpr BlockRun kDesyncBlocks[] = {
-#include "desync_blocks.inc"
-};
 constexpr int kHashRegions = 64;
 constexpr uint32_t kHashEvery = 60;  // steps
 constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
+std::vector<uint16_t> g_desync_blocks = build_desync_blocks(false);
 
 // Excluded half-open byte ranges [begin, end) inside kDesyncBlocks. These hold proven per-console presentation
 // state written on branches gated by the local player AID (0x0212C4E4) while surrounding memory is shared sim state.
@@ -1846,30 +1842,24 @@ public:
 
     StateHash state_hashes(NtrCpu* c) const {
         StateHash out;
-        static const int total = [] {
-            int n = 0;
-            for (const BlockRun& r : kDesyncBlocks) n += r.count;
-            return n;
-        }();
-        int i = 0;
-        for (const BlockRun& r : kDesyncBlocks)
-            for (int b = r.first; b < r.first + r.count; b++, i++) {
-                const int region = int(int64_t(i) * kHashRegions / total);
-                const uint32_t a = 0x02000000u + uint32_t(b) * 256;
-                const uint8_t* page = c->read_pages[a >> 12];
-                uint32_t& h = out.regions[size_t(region)];
-                if (!h) h = 2166136261u;
-                if (!page) continue;
-                const uint8_t* p = page + (a & 0xFFF);
-                for (int k = 0; k < 256; k++) {
-                    const uint32_t addr = a + uint32_t(k);
-                    if (is_hash_masked(addr) || is_per_console_indicator_slot(c, addr)) {
-                        out.masked.push_back(p[k]);
-                        continue;
-                    }
-                    h = (h ^ p[k]) * 16777619u;
+        const int total = static_cast<int>(g_desync_blocks.size());
+        for (int i = 0; i < total; ++i) {
+            const int region = int(int64_t(i) * kHashRegions / total);
+            const uint32_t a = 0x02000000u + uint32_t(g_desync_blocks[size_t(i)]) * 256;
+            const uint8_t* page = c->read_pages[a >> 12];
+            uint32_t& h = out.regions[size_t(region)];
+            if (!h) h = 2166136261u;
+            if (!page) continue;
+            const uint8_t* p = page + (a & 0xFFF);
+            for (int k = 0; k < 256; k++) {
+                const uint32_t addr = a + uint32_t(k);
+                if (is_hash_masked(addr) || is_per_console_indicator_slot(c, addr)) {
+                    out.masked.push_back(p[k]);
+                    continue;
                 }
+                h = (h ^ p[k]) * 16777619u;
             }
+        }
         return out;
     }
 
@@ -2027,34 +2017,28 @@ public:
             if (diff) {
                 if (rbdbg_on()) {
                     const uint32_t step = it->first;
-                    const int total = [] {
-                        int n = 0;
-                        for (const BlockRun& r : kDesyncBlocks) n += r.count;
-                        return n;
-                    }();
+                    const int total = static_cast<int>(g_desync_blocks.size());
                     int dumped = 0;
                     int undumped = 0;
                     bool truncated = false;
                     int i = 0;
-                    for (const BlockRun& r : kDesyncBlocks) {
-                        for (int b = r.first; b < r.first + r.count; b++, i++) {
-                            const int region = int(int64_t(i) * kHashRegions / total);
-                            if (!differing[size_t(region)]) continue;
-                            const uint32_t a = 0x02000000u + uint32_t(b) * 256;
-                            const uint8_t* page = rbdbg_cpu ? rbdbg_cpu->read_pages[a >> 12] : nullptr;
-                            if (!page) { undumped++; continue; }
-                            if (dumped >= kRbdbgMaxBlocks) { truncated = true; undumped++; continue; }
-                            const uint8_t* p = page + (a & 0xFFF);
-                            char hex[33];
-                            for (int k = 0; k < 16; k++) {
-                                const uint8_t byte = p[k];
-                                hex[2 * k] = "0123456789abcdef"[byte >> 4];
-                                hex[2 * k + 1] = "0123456789abcdef"[byte & 0xF];
-                            }
-                            hex[32] = '\0';
-                            log("rbdbgblk step %u region %d addr 0x%08x : %s\n", step, region, a, hex);
-                            dumped++;
+                    for (uint16_t block : g_desync_blocks) {
+                        const int region = int(int64_t(i++) * kHashRegions / total);
+                        if (!differing[size_t(region)]) continue;
+                        const uint32_t a = 0x02000000u + uint32_t(block) * 256;
+                        const uint8_t* page = rbdbg_cpu ? rbdbg_cpu->read_pages[a >> 12] : nullptr;
+                        if (!page) { undumped++; continue; }
+                        if (dumped >= kRbdbgMaxBlocks) { truncated = true; undumped++; continue; }
+                        const uint8_t* p = page + (a & 0xFFF);
+                        char hex[33];
+                        for (int k = 0; k < 16; k++) {
+                            const uint8_t byte = p[k];
+                            hex[2 * k] = "0123456789abcdef"[byte >> 4];
+                            hex[2 * k + 1] = "0123456789abcdef"[byte & 0xF];
                         }
+                        hex[32] = '\0';
+                        log("rbdbgblk step %u region %d addr 0x%08x : %s\n", step, region, a, hex);
+                        dumped++;
                     }
                     if (truncated) log("rbdbgblk step %u truncated %d\n", step, undumped);
                     // Diagnostic (FSR_NET_RBDBG=1): dump all present seat payloads for the differing step.
@@ -2583,6 +2567,7 @@ int input_delay() {
 void set_game_region(const char* game_code) {
     g_game_region_tag = region_compat_hash(0, game_code) >> 62;
     g_addresses = &kq9e::game_addresses_for_code(game_code);
+    g_desync_blocks = build_desync_blocks(g_addresses == &kq9e::kEuropeGameAddresses);
     Service& s = svc();
     s.local_mod_hash = tagged_mod_hash(s.local_mod_hash);
 }
