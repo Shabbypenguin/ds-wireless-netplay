@@ -56,7 +56,9 @@ void end_themed_modal() {
 
 void OnlineWindow::dev_scene(const char* scene) {
     if (!scene || std::strncmp(scene, "online-", 7) != 0) return;
-    dev_scene_ = scene;
+    std::string s = scene;
+    if (s.size() > 7 && s.compare(s.size() - 7, 7, "-narrow") == 0) s.erase(s.size() - 7);
+    dev_scene_ = s;
     open = true;
     if (!name_loaded_) {
         copy_to(name_buf_, sizeof name_buf_, "Shabby");
@@ -192,7 +194,7 @@ void OnlineWindow::draw() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float ui = ui_scale();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 8.f * ui, vp->WorkPos.y + 8.f * ui), ImGuiCond_FirstUseEver, ImVec2(1.f, 0.f));
-    const float window_width = 416.f * ui;
+    const float window_width = std::min(416.f * ui, vp->Size.x - 24.f * ui);
     ImGui::SetNextWindowSize(ImVec2(window_width, 695.f * ui), ImGuiCond_FirstUseEver);
     // No keyboard navigation inside: the game's keys must not press its buttons (text boxes still take typing).
     if (!begin_themed_window("Online play###online", "ONLINE PLAY", &open, ImVec2(window_width, 695.f * ui),
@@ -201,6 +203,8 @@ void OnlineWindow::draw() {
         end_themed_window();
         return;
     }
+    window_pos_ = ImGui::GetWindowPos();
+    window_size_ = ImGui::GetWindowSize();
     begin_section("Identity & Relay Server");
         // Your name
         ImGui::AlignTextToFramePadding();
@@ -224,14 +228,14 @@ void OnlineWindow::draw() {
             const float ui = ui_scale();
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0x26 / 255.f, 0x15 / 255.f, 0x18 / 255.f, 1.f));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
-            if (ImGui::BeginChild("##connlost", ImVec2(0, 30.f * ui), ImGuiChildFlags_Borders)) {
+            if (ImGui::BeginChild("##connlost", ImVec2(0, 30.f * ui), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "Lost the relay: reconnecting...");
                 const char* tag = "UDP :27400";
                 ImGui::PushFont(font_mono());
                 const float tw = ImGui::CalcTextSize(tag).x;
                 ImGui::PopFont();
-                ImGui::SameLine(ImGui::GetWindowWidth() - tw - ImGui::GetStyle().WindowPadding.x);
+                ImGui::SameLine(ImGui::GetWindowWidth() - tw - ImGui::GetStyle().WindowPadding.x * 2.f);
                 ImGui::PushFont(font_mono());
                 ImGui::TextDisabled("%s", tag);
                 ImGui::PopFont();
@@ -672,7 +676,7 @@ void OnlineWindow::draw_chat() {
     const float em = ImGui::GetFontSize();
     if (dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost") {
         const float ui = ui_scale();
-        const float chat_h = std::max(120.f * ui, ImGui::GetMainViewport()->WorkSize.y * .28f);
+        const float chat_h = std::max(120.f * ui, ImGui::GetMainViewport()->WorkSize.y * .44f);
         ImGui::BeginChild("dev-chat", ImVec2(0, chat_h), ImGuiChildFlags_Borders);
         ImGui::TextDisabled("You joined \"Chambers Run\".");
         ImGui::TextDisabled("Vatti joined the room.");
@@ -756,7 +760,12 @@ void OnlineWindow::draw_hold() {
         }
         ImGui::SameLine();
         ImGui::PushFont(font_heading());
-        ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "CONNECTION TO THE RELAY LOST. RECONNECTING...");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f));
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.f);
+        ImGui::TextUnformatted("CONNECTION TO THE RELAY LOST.");
+        ImGui::TextUnformatted("RECONNECTING...");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
         ImGui::PopFont();
         ImGui::PushTextWrapPos(em * 24);
         ImGui::TextUnformatted("The game is paused for everyone until this console is back.");
@@ -854,16 +863,16 @@ void OnlineWindow::draw_popups() {
         ImGui::OpenPopup("Leave room?");
         want_leave_ = false;
     }
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const ImVec2 mid(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f);
+    const ImVec2 mid(window_pos_.x + window_size_.x * 0.5f, window_pos_.y + window_size_.y * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0x08 / 255.f, 0x0A / 255.f, 0x0E / 255.f, .62f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * ui_scale(), 14.f * ui_scale()));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(340.f * ui_scale(), 0.f));
     const bool dev_modal = dev_scene_ == "online-create-room-dialog" || dev_scene_ == "online-password-dialog" ||
                            dev_scene_ == "online-relay-dialog";
     if (dev_modal) {
-        ImGui::SetNextWindowPos(vp->Pos, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(vp->Size, ImGuiCond_Always);
+        const ImGuiViewport* _vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(_vp->Pos, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(_vp->Size, ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(0.62f);
         ImGui::Begin("##dev-modal-dim", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |

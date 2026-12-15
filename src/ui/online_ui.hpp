@@ -6,6 +6,7 @@
 #include <string>
 
 #include "app_settings.hpp"
+#include "imgui.h"
 
 namespace kq9e {
 
@@ -49,6 +50,8 @@ private:
     char name_buf_[17] = "";
     bool name_loaded_ = false;
     std::string dev_scene_;
+    ImVec2 window_pos_{};
+    ImVec2 window_size_{};
     // chat
     char chat_buf_[201] = "";
     bool chat_scroll_ = false, chat_refocus_ = false;
