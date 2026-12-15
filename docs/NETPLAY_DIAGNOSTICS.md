@@ -22,13 +22,13 @@ Both players need to do this, on their own PC, in the same session.
 The game writes what the online layer is doing to stderr **and** into its own
 `logs/log-<pid>.txt` (in the `logs/` folder beside the executable): every relay step,
 hold, rollback decision and ping measurement, plus admitted delay, relay refusals,
-transitions and the desync report. Only a bounded set of log files is kept there, and
-user profile paths in logs are redacted to `%USERPROFILE%` / `~`. The `.bat` captures
+transitions and the desync report. Credential-style values and absolute paths in those log lines
+are redacted (`<redacted>` / `<path>`). The `.bat` captures
 stderr into the `netlog-*.txt` text file beside the exe; the same netplay lines are
 also in `logs/log-<pid>.txt`, which is now the simplest file to send.
 
 It does **not** record personal data, your ROM, your save, or your whole desktop, and
-the game's logs redact your user profile path as described above.
+the game's logs redact credential-style values and absolute paths as described above.
 **Chat is never written to the game's `logs/log-<pid>.txt`** - it goes to stderr only,
 by construction. The `.bat` captures stderr but filters out chat lines
 (`net: chat from ...`), so the `netlog-*.txt` it produces should not contain chat.

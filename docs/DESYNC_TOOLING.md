@@ -2,7 +2,7 @@
 
 Quick reference for the desync and write-trace diagnostics in `kq9e/netplay/wm_net.cpp` and `runtime/src/runtime.cpp`.
 
-All `net:` diagnostics are **on by default**: they are written to `stderr` and into the game's `logs/log-<pid>.txt` (in the `logs/` folder beside the program; bounded set kept, user profile paths redacted). Set `FSR_NET_LOG=0` (also `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines; reportable events (desync, relay refusals, mod mismatch, admitted delay, DataSharing start) are always logged regardless. `wrtrace` logs directly to `stderr` whenever enabled.
+All `net:` diagnostics are **on by default**: they are written to `stderr` and into the game's `logs/log-<pid>.txt` (in the `logs/` folder beside the program; credential-style values and absolute paths in log lines are redacted). Set `FSR_NET_LOG=0` (also `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines; reportable events (desync, relay refusals, mod mismatch, admitted delay, DataSharing start) are always logged regardless. `wrtrace` logs directly to `stderr` whenever enabled.
 
 ---
 
