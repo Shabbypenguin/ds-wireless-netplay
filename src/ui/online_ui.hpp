@@ -17,6 +17,7 @@ public:
         : settings_(settings), save_(std::move(save)), notify_(std::move(notify)) {}
 
     bool open = false;
+    void dev_scene(const char* scene);
 
     void draw();          // the window (when open)
     float hold_progress = 0;  // the app: how far "hold Start" has got (Return to lobby at 1)
@@ -47,6 +48,7 @@ private:
     std::string join_room_;
     char name_buf_[17] = "";
     bool name_loaded_ = false;
+    std::string dev_scene_;
     // chat
     char chat_buf_[201] = "";
     bool chat_scroll_ = false, chat_refocus_ = false;
