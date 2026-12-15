@@ -22,8 +22,19 @@ static int failures = 0;
 int main() {
     const uint64_t usa = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9E");
     const uint64_t eu = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9V");
+    const uint64_t usa_fr = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9E", 2);
+    const uint64_t eu_fr = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9V", 2);
     CHECK(usa != eu);
     CHECK(fsr::net::different_game_region(usa, eu));
+    CHECK(fsr::net::different_game_language(usa, usa_fr));
+    CHECK(fsr::net::different_game_language(usa, eu_fr));
+    CHECK(!fsr::net::different_game_language(usa_fr, eu_fr));
+    CHECK(!fsr::net::different_game_language(usa, usa));
+    CHECK(!fsr::net::different_game_region(usa, usa_fr));
+    CHECK(!fsr::net::different_game_region(
+        fsr::net::region_compat_hash(0x1234, "KQ9E", 5),
+        fsr::net::region_compat_hash(0x5678, "KQ9E", 5)));
+    CHECK((fsr::net::region_compat_hash(0x1234, "KQ9V") >> 62) == 2);
     CHECK(!fsr::net::different_game_region(
         fsr::net::region_compat_hash(0x1234, "KQ9E"),
         fsr::net::region_compat_hash(0x5678, "KQ9E")));

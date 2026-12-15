@@ -46,12 +46,17 @@ namespace fsr::net {
 namespace {
 
 unsigned g_game_region_tag = 1;
+uint8_t g_game_language = 1;
 const kq9e::GameAddresses* g_addresses = &kq9e::kUsaGameAddresses;
 uint64_t tagged_mod_hash(uint64_t hash) {
-    return (uint64_t(g_game_region_tag) << 62) | (hash & kModHashPayloadMask);
+    return (uint64_t(g_game_region_tag) << 62) | (uint64_t(g_game_language & 7) << 59) |
+           (hash & kModHashPayloadMask);
 }
-const char* region_pair(uint64_t a, uint64_t b) {
-    return fsr::net::different_game_region(a, b) ? "Rooms are per game region (USA/Europe)." : nullptr;
+std::string region_pair(uint64_t a, uint64_t b) {
+    if (fsr::net::different_game_region(a, b)) return "Rooms are per game region (USA/Europe).";
+    if (fsr::net::different_game_language(a, b))
+        return "Rooms need the same game language. Ask the host which language to select in Preferences.";
+    return {};
 }
 
 static uint64_t now_us();  // forward declaration (defined later in this TU)
@@ -1067,8 +1072,8 @@ public:
             if (wit == warned_mod_child.end() || wit->second != session) {
                 warned_mod_child[seat] = session;
                 const std::string who = seat_name(seat);
-                if (const char* reason = region_pair(child_mod_hash, local_mod_hash)) {
-                    log_always("net: rejected join from %s (seat %d): %s\n", who.c_str(), seat, reason);
+                if (const std::string reason = region_pair(child_mod_hash, local_mod_hash); !reason.empty()) {
+                    log_always("net: rejected join from %s (seat %d): %s\n", who.c_str(), seat, reason.c_str());
                     event = "Blocked " + who + " from joining: " + reason;
                 } else {
                     log_always("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
@@ -1648,8 +1653,8 @@ public:
                     if (wit == warned_mod_parent.end() || wit->second != p.session) {
                         warned_mod_parent[seat] = p.session;
                         const std::string who = seat_name(seat);
-                        if (const char* reason = region_pair(p.mod_hash, local_mod_hash)) {
-                            log_always("net: skipping host %s (seat %d): %s\n", who.c_str(), seat, reason);
+                        if (const std::string reason = region_pair(p.mod_hash, local_mod_hash); !reason.empty()) {
+                            log_always("net: skipping host %s (seat %d): %s\n", who.c_str(), seat, reason.c_str());
                             event = "Cannot join " + who + "'s group: " + reason;
                         } else {
                             log_always("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
@@ -2565,9 +2570,14 @@ int input_delay() {
 
 // [MODS] Public accessors for local & peer mod compatibility in UI and runtime.
 void set_game_region(const char* game_code) {
-    g_game_region_tag = region_compat_hash(0, game_code) >> 62;
+    g_game_region_tag = game_code && std::memcmp(game_code, "KQ9V", 4) == 0 ? 2 : 1;
     g_addresses = &kq9e::game_addresses_for_code(game_code);
     g_desync_blocks = build_desync_blocks(g_addresses == &kq9e::kEuropeGameAddresses);
+    Service& s = svc();
+    s.local_mod_hash = tagged_mod_hash(s.local_mod_hash);
+}
+void set_game_language(uint8_t language) {
+    g_game_language = language >= 1 && language <= 5 ? language : 1;
     Service& s = svc();
     s.local_mod_hash = tagged_mod_hash(s.local_mod_hash);
 }
