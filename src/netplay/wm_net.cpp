@@ -83,15 +83,14 @@ constexpr uint32_t kBssTemplate[] = {
     0x00000026, 0x00010001, 0x00000000, 0x01160014, 0x003800e4,
 };
 
-// The desync check: these blocks of main RAM (game state, the same on every console) are hashed every second, in
-// kHashRegions groups; consoles compare.
+// The desync check hashes sampled 256-byte main-RAM blocks every second into kHashRegions groups; consoles compare.
 constexpr int kHashRegions = 64;
 constexpr uint32_t kHashEvery = 60;  // steps
 constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
 std::vector<uint16_t> g_desync_blocks = build_desync_blocks(false);
 
-// Excluded half-open byte ranges [begin, end) inside kDesyncBlocks. These hold proven per-console presentation
-// state written on branches gated by the local player AID (0x0212C4E4) while surrounding memory is shared sim state.
+// Masked bytes in [begin, end) are skipped by the per-region hash and retained for masked-byte diagnostics.
+// Their containing blocks remain hashed; only those byte contributions are omitted.
 static bool is_hash_masked(uint32_t addr) {
     for (const auto& m : g_addresses->netplay.mask_ranges) {
         if (addr < m.begin || addr >= m.end) continue;

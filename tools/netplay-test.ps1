@@ -6,6 +6,8 @@ param(
     [int]$Frames = 0,
     [ValidateRange(0, 5)] [int]$LangP1 = 0,
     [ValidateRange(0, 5)] [int]$LangP2 = 0,
+    [ValidateRange(0, 5)] [int]$LangP3 = 0,
+    [ValidateRange(0, 5)] [int]$LangP4 = 0,
     [int]$StaggerSeconds = 3,
     [int]$HostBeginFrame = 4200,
     [Parameter(Mandatory=$true)] [string]$Save,
@@ -192,7 +194,13 @@ try {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         foreach ($k in $baseEnv.Keys) { $psi.EnvironmentVariables[$k] = [string]$baseEnv[$k] }
-        $language = if ($i -eq 1) { $LangP1 } elseif ($i -eq 2) { $LangP2 } else { 0 }
+        $language = switch ($i) {
+            1 { $LangP1 }
+            2 { $LangP2 }
+            3 { $LangP3 }
+            4 { $LangP4 }
+            default { 0 }
+        }
         if ($language -gt 0) { $psi.EnvironmentVariables["FSR_LANGUAGE"] = "$language" }
         $psi.EnvironmentVariables["KQ9E_NET"] = "$Relay/$Room/P$i"
         $psi.EnvironmentVariables["KQ9E_NET_PASS"] = $Password
@@ -211,14 +219,12 @@ try {
         $procInfos += [pscustomobject]@{ Proc = $p; ErrTask = $errTask; OutTask = $outTask; Index = $i; ErrPath = $errs[$i]; OutPath = $outs[$i] }
     }
 
-    # wait: stop as soon as any instance exits, then kill the rest
+    # Wait for each peer's own final desync/rollback summary; only terminate on timeout.
     $killedCount = 0
     $deadline = (Get-Date).AddMinutes(15)
     while ($true) {
         $running = @($procInfos | Where-Object { -not $_.Proc.HasExited })
         if ($running.Count -eq 0) { break }
-        $exited = @($procInfos | Where-Object { $_.Proc.HasExited })
-        if ($exited.Count -gt 0) { break }
         if ((Get-Date) -gt $deadline) { break }
         Start-Sleep -Milliseconds 500
     }
@@ -335,7 +341,12 @@ try {
     Write-Host ""
     Write-Host "Run folder: $work"
     Write-Host "Frames: $Frames"
-    Write-Host "Languages: P1=$(if ($LangP1 -gt 0) { $LangP1 } else { 'inherited/default' }) P2=$(if ($Players -ge 2 -and $LangP2 -gt 0) { $LangP2 } elseif ($Players -ge 2) { 'inherited/default' } else { 'n/a' })"
+    $languageLabels = @($LangP1, $LangP2, $LangP3, $LangP4)
+    $languageSummary = for ($i = 1; $i -le $Players; $i++) {
+        $label = if ($languageLabels[$i - 1] -gt 0) { $languageLabels[$i - 1] } else { "inherited/default" }
+        "P$i=$label"
+    }
+    Write-Host "Languages: $($languageSummary -join ' ')"
     Write-Host "HostBeginFrame: $HostBeginFrame"
     Write-Host "Rollback: $(if ($Rollback) { 'yes' } else { 'no' })"
     Write-Host "ShotEvery: $ShotEvery"
