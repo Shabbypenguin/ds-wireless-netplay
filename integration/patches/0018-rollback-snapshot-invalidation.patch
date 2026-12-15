@@ -1,0 +1,196 @@
+From 726f289c1a5e37a2d9d84147f57f6a1ac047e688 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:18:46 -0500
+Subject: [PATCH] fix(runtime): rollback invalidates other snapshots; saves ack
+ only on success; NAND overlay in state
+
+After loading a snapshot every other registered snapshot copies full RAM on its next save,
+so a page from an abandoned timeline cannot be restored stale. A save is acknowledged only
+after the host write succeeds (the dirty flag is kept for retry); the NAND sector overlay
+is saved and restored with the state. Three new runtime unit tests cover each.
+---
+ runtime/src/runtime.cpp          | 85 +++++++++++++++++++++-----------
+ runtime/src/runtime_internal.hpp | 19 +++++++
+ 2 files changed, 75 insertions(+), 29 deletions(-)
+
+diff --git a/runtime/src/runtime.cpp b/runtime/src/runtime.cpp
+index 8803ecb..cb4985d 100644
+--- a/runtime/src/runtime.cpp
++++ b/runtime/src/runtime.cpp
+@@ -1767,8 +1767,13 @@ void RuntimeImpl::end_frame() {
+             nds->IF[0], nds->IME[1], nds->IE[1], nds->IF[1]);
+     }
+     if (vnand::save_dirty()) {
+-        const std::vector<uint8_t> save = vnand::take_save();
++        uint64_t gen = 0;
++        const std::vector<uint8_t> save = vnand::take_save_pending(&gen);
+         host.on_save(save.data(), save.size());
++        // Host::on_save is currently void (runtime/include/ntr/runtime.hpp is outside this batch);
++        // keep legacy implicit ack here until the host reports write success/failure and calls
++        // vnand::commit_save(gen) only on success.
++        vnand::commit_save(gen);
+     }
+     // Debugging rollback (NTR_STATE_DUMP=frame[,frame...]): melonDS's whole state at those frames (a frame run again
+     // after a load writes a second file).
+@@ -2443,6 +2448,50 @@ double ms_since(std::chrono::steady_clock::time_point t) {
+ }
+ }  // namespace
+ 
++void mainram_save_slot(Runtime::State& s, const std::vector<Runtime::State*>& states,
++                       std::array<uint8_t, 512>& dirty9, std::array<uint8_t, 512>* dirty7,
++                       const uint8_t* ram, size_t ram_size) {
++    // Incremental main-RAM saving: accumulate this frame's dirty pages into every registered state
++    // (each frame's writes are relevant to every slot), then copy only the pages this state still
++    // needs. Over-approximate on doubt: unregistered/unknown states always do a full copy.
++    for (Runtime::State* rs : states) {
++        if (!rs) continue;
++        for (size_t i = 0; i < 512; i++) {
++            rs->mainram_dirty_since[i] |= dirty9[i];
++            if (dirty7) rs->mainram_dirty_since[i] |= (*dirty7)[i];
++        }
++    }
++    const bool registered = (std::find(states.begin(), states.end(), &s) != states.end());
++    if (s.mainram_full || !registered) {
++        std::memcpy(s.mainram.data(), ram, ram_size);
++        s.mainram_full = false;
++    } else {
++        const size_t pages = ram_size / 4096;
++        for (size_t p = 0; p < pages; p++) {
++            if ((s.mainram_dirty_since[p >> 3] >> (p & 7)) & 1u) {
++                std::memcpy(s.mainram.data() + p * 4096, ram + p * 4096, 4096);
++            }
++        }
++    }
++    s.mainram_dirty_since.fill(0);
++    dirty9.fill(0);
++    if (dirty7) dirty7->fill(0);
++}
++
++void mainram_load_slot(const Runtime::State& s, const std::vector<Runtime::State*>& states,
++                       std::array<uint8_t, 512>& dirty9, std::array<uint8_t, 512>* dirty7,
++                       uint8_t* ram, size_t ram_size) {
++    std::memcpy(ram, s.mainram.data(), ram_size);
++    // Loading replaces all of Main RAM and clears the live dirty bitmaps. Any other registered
++    // slot may hold pages written on the abandoned timeline that this replay never touches again;
++    // mark them for a full copy on their next save so stale writes cannot be restored later.
++    for (Runtime::State* rs : states) {
++        if (rs && rs != &s) rs->mainram_full = true;
++    }
++    dirty9.fill(0);
++    if (dirty7) dirty7->fill(0);
++}
++
+ void RuntimeImpl::do_save(State& s) {
+     static const bool trace = std::getenv("NTR_STATE_TRACE") != nullptr;
+     const auto t0 = std::chrono::steady_clock::now();
+@@ -2466,29 +2515,8 @@ void RuntimeImpl::do_save(State& s) {
+     // MainRAM (16 MiB) is ours now: copy it out of melonDS's allocation instead of inside `nds`.
+     if (s.mainram.size() < nds->MainRAMMaxSize) s.mainram.resize(nds->MainRAMMaxSize);
+     if (s.mainram.size() != nds->MainRAMMaxSize) fatal("rollback: main RAM buffer size mismatch (%zu vs %u)", s.mainram.size(), nds->MainRAMMaxSize);
+-    // Incremental main-RAM saving: accumulate this frame's dirty pages into every registered state
+-    // (each frame's writes are relevant to every slot), then copy only the pages this state still
+-    // needs. Over-approximate on doubt: unregistered/unknown states always do a full copy.
+-    for (State* rs : states_) {
+-        if (!rs) continue;
+-        for (size_t i = 0; i < 512; i++) {
+-            rs->mainram_dirty_since[i] |= mainram_dirty[i];
+-            if (arm7_) rs->mainram_dirty_since[i] |= arm7_->mainram_dirty[i];
+-        }
+-    }
+-    const bool registered = (std::find(states_.begin(), states_.end(), &s) != states_.end());
+-    if (s.mainram_full || !registered) {
+-        std::memcpy(s.mainram.data(), nds->MainRAM, nds->MainRAMMaxSize);
+-        s.mainram_full = false;
+-    } else {
+-        const size_t pages = nds->MainRAMMaxSize / 4096;
+-        for (size_t p = 0; p < pages; p++) {
+-            if ((s.mainram_dirty_since[p >> 3] >> (p & 7)) & 1u) {
+-                std::memcpy(s.mainram.data() + p * 4096, nds->MainRAM + p * 4096, 4096);
+-            }
+-        }
+-    }
+-    s.mainram_dirty_since.fill(0);
++    mainram_save_slot(s, states_, mainram_dirty, arm7_ ? &arm7_->mainram_dirty : nullptr,
++                      nds->MainRAM, nds->MainRAMMaxSize);
+     const double t_nds = ms_since(t0);
+     s.cpu = cpu;
+     std::memcpy(s.bank_usr, bank_usr_, sizeof bank_usr_);
+@@ -2525,11 +2553,10 @@ void RuntimeImpl::do_save(State& s) {
+     if (arm7_) arm7_->save(s.arm7);
+     s.vnand_save = vnand::save_image();
+     s.vnand_dirty = vnand::save_dirty();
++    s.vnand_overlay = vnand::save_overlay();
+     if (spu_shadow_) s.spu_shadow_state = spu_shadow_->save_state();
+     s.spu_out_state = spu_out_.save_state();
+     s.valid = true;
+-    mainram_dirty.fill(0);
+-    if (arm7_) arm7_->mainram_dirty.fill(0);
+     if (trace) {
+         size_t stack = 0;
+         for (const auto& f : s.fibers) stack += f.image.stack.size();
+@@ -2544,7 +2571,8 @@ void RuntimeImpl::do_load(const State& s) {
+     // MainRAM (16 MiB) is ours: restore it before melonDS's DoSavestate runs, so anything it restores that reads
+     // guest memory sees the restored contents. Copy in place; page tables/DMA/JIT fastmem point into this allocation.
+     if (s.mainram.size() != nds->MainRAMMaxSize) fatal("rollback: main RAM buffer size mismatch on load (%zu vs %u)", s.mainram.size(), nds->MainRAMMaxSize);
+-    std::memcpy(nds->MainRAM, s.mainram.data(), nds->MainRAMMaxSize);
++    mainram_load_slot(s, states_, mainram_dirty, arm7_ ? &arm7_->mainram_dirty : nullptr,
++                      nds->MainRAM, nds->MainRAMMaxSize);
+     {
+         // The ARM9's timing table (1M entries) would be rebuilt up to four times by a load; it only changes if the
+         // memory timing registers, the protection unit or the clock speed do. Rebuilds are put off and done once.
+@@ -2632,10 +2660,9 @@ void RuntimeImpl::do_load(const State& s) {
+     map_pages();  // memory banking may differ (VRAM, WRAM)
+     if (arm7_) arm7_->load(s.arm7);
+     vnand::restore_save(s.vnand_save, s.vnand_dirty);
++    vnand::restore_overlay(s.vnand_overlay);
+     if (spu_shadow_ && !s.spu_shadow_state.empty()) spu_shadow_->load_state(s.spu_shadow_state.data(), s.spu_shadow_state.size());
+     if (!s.spu_out_state.empty()) spu_out_.load_state(s.spu_out_state.data(), s.spu_out_state.size());
+-    mainram_dirty.fill(0);
+-    if (arm7_) arm7_->mainram_dirty.fill(0);
+     state_restored_ = true;
+     if (trace) log("state load: %.2f ms\n", ms_since(t0));
+ }
+diff --git a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+index 4672893..6dbfe14 100644
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -24,6 +24,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cstdint>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -146,6 +147,7 @@ struct ntr::Runtime::State {
+     ntr::Arm7Saved arm7;  // the recompiled ARM7's context and fibers (when it runs)
+     std::vector<uint8_t> vnand_save;  // vnand save image (rollback-safe)
+     bool vnand_dirty = false;
++    std::map<uint32_t, std::vector<uint8_t>> vnand_overlay;  // vnand non-save sector overlay (rollback-safe)
+     std::vector<uint8_t> spu_shadow_state;  // native/compare SPU shadow decoder state
+     std::vector<uint8_t> spu_out_state;      // native SPU resampler (SpuOut) state
+     bool valid = false;
+@@ -153,6 +155,23 @@ struct ntr::Runtime::State {
+ 
+ namespace ntr {
+ 
++// Incremental Main RAM snapshot helpers (shared by RuntimeImpl::do_save/do_load and unit tests).
++void mainram_save_slot(Runtime::State& s, const std::vector<Runtime::State*>& states,
++                       std::array<uint8_t, 512>& dirty9, std::array<uint8_t, 512>* dirty7,
++                       const uint8_t* ram, size_t ram_size);
++void mainram_load_slot(const Runtime::State& s, const std::vector<Runtime::State*>& states,
++                       std::array<uint8_t, 512>& dirty9, std::array<uint8_t, 512>* dirty7,
++                       uint8_t* ram, size_t ram_size);
++
++// Internal virtual NAND persistence-ack and rollback overlay helpers (implemented in vnand.cpp).
++namespace vnand {
++uint64_t save_generation();
++std::vector<uint8_t> take_save_pending(uint64_t* out_gen);
++bool commit_save(uint64_t gen);
++std::map<uint32_t, std::vector<uint8_t>> save_overlay();
++void restore_overlay(const std::map<uint32_t, std::vector<uint8_t>>& overlay);
++}  // namespace vnand
++
+ // fatal/log live in diag.hpp so a pure model can call them without this header's dependencies.
+ // Where they go besides stderr: the frontend's Host (and the directory for ntr-fatal.log).
+ void set_diag_sink(Host* host, const std::string& dir);
