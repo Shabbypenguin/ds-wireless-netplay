@@ -37,10 +37,19 @@
 #include "ntr/nitro.h"
 #include "ntr/runtime.hpp"
 #include "protocol.hpp"
+#include "region_compat.hpp"
 
 namespace fsr::net {
 
 namespace {
+
+unsigned g_game_region_tag = 1;
+uint64_t tagged_mod_hash(uint64_t hash) {
+    return (uint64_t(g_game_region_tag) << 62) | (hash & kModHashPayloadMask);
+}
+const char* region_pair(uint64_t a, uint64_t b) {
+    return fsr::net::different_game_region(a, b) ? "Rooms are per game region (USA/Europe)." : nullptr;
+}
 
 static uint64_t now_us();  // forward declaration (defined later in this TU)
 static bool rbdbg_on();  // forward declaration (defined later in this TU)
@@ -1087,9 +1096,14 @@ public:
             if (wit == warned_mod_child.end() || wit->second != session) {
                 warned_mod_child[seat] = session;
                 const std::string who = seat_name(seat);
-                log_always("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
-                    who.c_str(), seat, (unsigned long long)child_mod_hash, (unsigned long long)local_mod_hash);
-                event = "Blocked " + who + " from joining: mods do not match yours.";
+                if (const char* reason = region_pair(child_mod_hash, local_mod_hash)) {
+                    log_always("net: rejected join from %s (seat %d): %s\n", who.c_str(), seat, reason);
+                    event = "Blocked " + who + " from joining: " + reason;
+                } else {
+                    log_always("mods: rejected join from %s (seat %d): mod hash %016llx != ours %016llx\n",
+                        who.c_str(), seat, (unsigned long long)child_mod_hash, (unsigned long long)local_mod_hash);
+                    event = "Blocked " + who + " from joining: mods do not match yours.";
+                }
                 add_chat({}, event, true);
             }
             return;
@@ -1663,9 +1677,14 @@ public:
                     if (wit == warned_mod_parent.end() || wit->second != p.session) {
                         warned_mod_parent[seat] = p.session;
                         const std::string who = seat_name(seat);
-                        log_always("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
-                            who.c_str(), seat, (unsigned long long)p.mod_hash, (unsigned long long)local_mod_hash);
-                        event = "Cannot join " + who + "'s group: mods do not match yours.";
+                        if (const char* reason = region_pair(p.mod_hash, local_mod_hash)) {
+                            log_always("net: skipping host %s (seat %d): %s\n", who.c_str(), seat, reason);
+                            event = "Cannot join " + who + "'s group: " + reason;
+                        } else {
+                            log_always("mods: skipping host %s (seat %d): mod hash %016llx != ours %016llx\n",
+                                who.c_str(), seat, (unsigned long long)p.mod_hash, (unsigned long long)local_mod_hash);
+                            event = "Cannot join " + who + "'s group: mods do not match yours.";
+                        }
                         add_chat({}, event, true);
                     }
                     continue;
@@ -2586,9 +2605,14 @@ int input_delay() {
 }
 
 // [MODS] Public accessors for local & peer mod compatibility in UI and runtime.
+void set_game_region(const char* game_code) {
+    g_game_region_tag = region_compat_hash(0, game_code) >> 62;
+    Service& s = svc();
+    s.local_mod_hash = tagged_mod_hash(s.local_mod_hash);
+}
 void set_mod_info(uint64_t hash, const std::string& summary) {
     Service& s = svc();
-    s.local_mod_hash = hash;
+    s.local_mod_hash = tagged_mod_hash(hash);
     s.local_mod_summary = summary.empty() ? (hash ? "modded" : "vanilla") : summary;
     s.paths_sent_ms = 0;
     s.send_paths();

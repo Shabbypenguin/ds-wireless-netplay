@@ -138,6 +138,8 @@ Not yet tested: 3–4 players, and joining/leaving at higher delays beyond the o
 - Steps are zero-run encoded (most of the 56 bytes are usually zero).
 - Players must run the same build: the game module's manifest hash is part of HELLO; mismatches are refused with
   a clear message ("P2 has a different version").
+- Group compatibility also includes the game region. USA (`KQ9E`) and Europe (`KQ9V`) clients cannot join one
+  another's group; the client reports: "Rooms are per game region (USA/Europe)."
 - Online mode turns off "pause while menus are open" (one paused player would stall everyone).
 
 ### 4.4 Relay server (separate program)

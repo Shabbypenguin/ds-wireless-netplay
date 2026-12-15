@@ -1,5 +1,6 @@
 // Round-trip test for protocol.hpp Writer/Reader primitives (no game data).
 #include "protocol.hpp"
+#include "region_compat.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,15 @@ static int failures = 0;
     } while (0)
 
 int main() {
+    const uint64_t usa = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9E");
+    const uint64_t eu = fsr::net::region_compat_hash(0x0123456789ABCDEFULL, "KQ9V");
+    CHECK(usa != eu);
+    CHECK(fsr::net::different_game_region(usa, eu));
+    CHECK(!fsr::net::different_game_region(
+        fsr::net::region_compat_hash(0x1234, "KQ9E"),
+        fsr::net::region_compat_hash(0x5678, "KQ9E")));
+    CHECK(!fsr::net::different_game_region(usa, usa));
+    CHECK(!fsr::net::different_game_region(usa, 0));
     // Encode a message using every Writer primitive, including the 64-bit mod hash.
     Writer w;
     w.u8(0xAB);
