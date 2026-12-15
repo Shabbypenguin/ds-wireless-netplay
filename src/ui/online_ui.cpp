@@ -1,9 +1,12 @@
 #include "online_ui.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
 
 #include "imgui.h"
 #include "netplay/wm_net.hpp"
@@ -16,6 +19,73 @@ namespace net = fsr::net;
 using net::NetClient;
 
 namespace {
+bool g_check_text_bounds = false;
+int g_text_item_count = 0;
+int g_text_outside_count = 0;
+struct TextBoundRecord { ImVec2 min, max, content_min, content_max; };
+std::vector<TextBoundRecord> g_text_bounds;
+ImVec2 g_online_content_min, g_online_content_max;
+ImVec2 g_online_window_size;
+
+void record_text_item() {
+    if (!g_check_text_bounds) return;
+    ++g_text_item_count;
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
+    ImVec2 content_min = g_online_content_min;
+    ImVec2 content_max = g_online_content_max;
+    if (ImGui::GetWindowSize().x < g_online_window_size.x - 60.f * ui_scale()) {
+        const ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+        const ImVec2 padding = ImGui::GetStyle().WindowPadding;
+        content_min = ImVec2(std::floor(pos.x + padding.x), std::floor(pos.y + padding.y));
+        content_max = ImVec2(std::ceil(pos.x + size.x - padding.x), std::ceil(pos.y + size.y - padding.y));
+    }
+    const bool outside = min.x < content_min.x || min.y < content_min.y ||
+                         max.x > content_max.x || max.y > content_max.y;
+    g_text_bounds.push_back({min, max, content_min, content_max});
+    if (outside)
+        ++g_text_outside_count;
+}
+
+void checked_text(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+    record_text_item();
+}
+void checked_text_disabled(const char* fmt, ...) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+    ImGui::PopStyleColor();
+    record_text_item();
+}
+void checked_text_colored(const ImVec4& color, const char* fmt, ...) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+    ImGui::PopStyleColor();
+    record_text_item();
+}
+void checked_text_wrapped(const char* fmt, ...) {
+    ImGui::PushTextWrapPos(0.f);
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+    ImGui::PopTextWrapPos();
+    record_text_item();
+}
+void checked_text_unformatted(const char* text, const char* text_end = nullptr) {
+    ImGui::TextUnformatted(text, text_end);
+    record_text_item();
+}
+
 void copy_to(char* dst, size_t n, const std::string& s) {
     std::snprintf(dst, n, "%s", s.c_str());
 }
@@ -97,7 +167,7 @@ void OnlineWindow::menu_items() {
         if (open) opened_ms_ = net::now_ms();
     }
     if (c.joined() || c.reconnecting()) {
-        ImGui::TextDisabled("In room \"%s\" (%d players)", c.room().c_str(), __builtin_popcount(c.seat_mask()));
+        checked_text_disabled("In room \"%s\" (%d players)", c.room().c_str(), __builtin_popcount(c.seat_mask()));
         if (ImGui::MenuItem("Leave room")) {
             if (net::group_active()) want_leave_ = open = true;
             else c.leave();
@@ -181,7 +251,7 @@ void OnlineWindow::draw_overlay() {
     ImGui::SetNextWindowBgAlpha(0.85f);
     ImGui::Begin("##netwait", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                                            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-    ImGui::TextColored(ImVec4(1.f, 0.85f, 0.4f, 1.f), "%s", w.c_str());
+    checked_text_colored(ImVec4(1.f, 0.85f, 0.4f, 1.f), "%s", w.c_str());
     ImGui::End();
 }
 
@@ -190,6 +260,15 @@ void OnlineWindow::draw() {
         if (const char* scene = std::getenv("FSR_UI_SCENE")) dev_scene(scene);
     }
     if (!open) return;
+    const char* shot_path = std::getenv("FSR_UI_SHOT");
+    const bool check_text = shot_path && std::getenv("FSR_UI_SCENE") &&
+                            std::strncmp(std::getenv("FSR_UI_SCENE"), "online-", 7) == 0;
+    if (check_text) {
+        g_text_item_count = 0;
+        g_text_outside_count = 0;
+        g_text_bounds.clear();
+        g_check_text_bounds = true;
+    }
     const float em = ImGui::GetFontSize();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float ui = ui_scale();
@@ -205,10 +284,15 @@ void OnlineWindow::draw() {
     }
     window_pos_ = ImGui::GetWindowPos();
     window_size_ = ImGui::GetWindowSize();
+    g_online_window_size = window_size_;
+    const ImVec2 padding = ImGui::GetStyle().WindowPadding;
+    g_online_content_min = ImVec2(std::floor(window_pos_.x + padding.x), std::floor(window_pos_.y + padding.y));
+    g_online_content_max = ImVec2(std::ceil(window_pos_.x + window_size_.x - padding.x),
+                                  std::ceil(window_pos_.y + window_size_.y - padding.y));
     begin_section("Identity & Relay Server");
         // Your name
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Your name");
+        checked_text_unformatted("Your name");
         ImGui::SameLine(em * 6);
         ImGui::SetNextItemWidth(-FLT_MIN);
         if (ImGui::InputTextWithHint("##name", "Player", name_buf_, sizeof name_buf_)) {
@@ -230,14 +314,14 @@ void OnlineWindow::draw() {
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
             if (ImGui::BeginChild("##connlost", ImVec2(0, 30.f * ui), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "Lost the relay: reconnecting...");
+                checked_text_colored(ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f), "Lost the relay: reconnecting...");
                 const char* tag = "UDP :27400";
                 ImGui::PushFont(font_mono());
                 const float tw = ImGui::CalcTextSize(tag).x;
                 ImGui::PopFont();
                 ImGui::SameLine(ImGui::GetWindowWidth() - tw - ImGui::GetStyle().WindowPadding.x * 2.f);
                 ImGui::PushFont(font_mono());
-                ImGui::TextDisabled("%s", tag);
+                checked_text_disabled("%s", tag);
                 ImGui::PopFont();
             }
             ImGui::EndChild();
@@ -248,7 +332,7 @@ void OnlineWindow::draw() {
         draw_room();
         ImGui::EndChild();
         ImGui::Spacing();
-        begin_section("Room Chat");
+        begin_section("Room Chat", true);
         draw_chat();
         end_section();
     } else {
@@ -259,6 +343,19 @@ void OnlineWindow::draw() {
     end_themed_window();
     draw_popups();
     draw_hold();
+    if (check_text) {
+        g_check_text_bounds = false;
+        std::ofstream log(std::string(shot_path) + ".layout.txt");
+        log << "scene=" << std::getenv("FSR_UI_SCENE") << " text_items=" << g_text_item_count
+            << " text_outside_content=" << g_text_outside_count << "\n";
+        for (const auto& r : g_text_bounds) {
+            if (r.min.x < r.content_min.x || r.min.y < r.content_min.y ||
+                r.max.x > r.content_max.x || r.max.y > r.content_max.y)
+                log << "outside=(" << r.min.x << "," << r.min.y << ")-(" << r.max.x << "," << r.max.y
+                    << ") content=(" << r.content_min.x << "," << r.content_min.y << ")-("
+                    << r.content_max.x << "," << r.content_max.y << ")\n";
+        }
+    }
 }
 
 void OnlineWindow::draw_relays() {
@@ -269,7 +366,7 @@ void OnlineWindow::draw_relays() {
     const bool in_room = (c.room_state() != NetClient::RoomState::None && c.room_state() != NetClient::RoomState::Refused) ||
                          dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost";
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Relay");
+    checked_text_unformatted("Relay");
     ImGui::SameLine(em * 6);
     ImGui::BeginDisabled(in_room);
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -312,12 +409,12 @@ void OnlineWindow::draw_browser() {
     const float em = ImGui::GetFontSize();
     NetClient& c = net::client();
     if (dev_scene_ == "online-connecting") {
-        ImGui::Text("Joining \"Chambers Run\"...");
+        checked_text("Joining \"Chambers Run\"...");
         ImGui::Button("Cancel");
         return;
     }
     if (dev_scene_.rfind("online-", 0) == 0) {
-        ImGui::TextDisabled("Rooms on this relay (double-click a room or select and click Join):");
+        checked_text_disabled("Rooms on this relay (double-click a room or select and click Join):");
         if (ImGui::BeginTable("dev-rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY, ImVec2(0, em * 11))) {
             ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2.4f);
             ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch, 1.4f);
@@ -339,8 +436,8 @@ void OnlineWindow::draw_browser() {
                     ImGui::Selectable(r.c_str(), i == 0, ImGuiSelectableFlags_SpanAllColumns);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rooms[i]);
                 }
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(hosts[i]);
-                ImGui::TableNextColumn(); ImGui::PushFont(font_mono()); ImGui::Text("%d/4", i == 2 ? 4 : i == 1 ? 2 : 3); ImGui::PopFont();
+                ImGui::TableNextColumn(); checked_text_unformatted(hosts[i]);
+                ImGui::TableNextColumn(); ImGui::PushFont(font_mono()); checked_text("%d/4", i == 2 ? 4 : i == 1 ? 2 : 3); ImGui::PopFont();
                 ImGui::TableNextColumn();
                 {
                     const float avail = ImGui::GetContentRegionAvail().x;
@@ -349,7 +446,7 @@ void OnlineWindow::draw_browser() {
                         while (!st.empty() && ImGui::CalcTextSize((st + "...").c_str()).x > avail) st.pop_back();
                         st += "...";
                     }
-                    ImGui::TextDisabled("%s", st.c_str());
+                    checked_text_disabled("%s", st.c_str());
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", statuses[i]);
                 }
             }
@@ -357,7 +454,7 @@ void OnlineWindow::draw_browser() {
         }
         primary_button("Join"); ImGui::SameLine(); ImGui::Button("Create room...");
         ImGui::Spacing();
-        ImGui::TextWrapped("Everyone in a room plays together: join a room here first, then use the game's own multiplayer menu (Create a group / Join a group).");
+        checked_text_wrapped("Everyone in a room plays together: join a room here first, then use the game's own multiplayer menu (Create a group / Join a group).");
         return;
     }
     const uint64_t t = net::now_ms();
@@ -366,19 +463,19 @@ void OnlineWindow::draw_browser() {
         last_list_ms_ = t;
     }
     if (c.room_state() == NetClient::RoomState::Joining) {
-        ImGui::Text("Joining \"%s\"...", c.room().c_str());
+        checked_text("Joining \"%s\"...", c.room().c_str());
         if (ImGui::Button("Cancel")) c.leave();
         return;
     }
     if (c.room_state() == NetClient::RoomState::Refused) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", c.error().c_str());
+        checked_text_colored(ImVec4(1, 0.5f, 0.4f, 1), "%s", c.error().c_str());
         ImGui::PopTextWrapPos();
     }
 
     const auto& rooms = c.rooms();
     const bool heard = c.rooms_time_ms() != 0 && t - c.rooms_time_ms() < 10000;
-    ImGui::TextDisabled("%s", !c.is_open() ? "Relay not set." : !heard ? (t - opened_ms_ > 4000 ? "No answer from the relay." : "Asking the relay...")
+    checked_text_disabled("%s", !c.is_open() ? "Relay not set." : !heard ? (t - opened_ms_ > 4000 ? "No answer from the relay." : "Asking the relay...")
                               : rooms.empty() ? "No rooms yet: create one."
                                               : "Rooms on this relay:");
     if (ImGui::BeginTable("rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
@@ -406,11 +503,11 @@ void OnlineWindow::draw_browser() {
             }
             ImGui::PopID();
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(r.host.c_str());
+            checked_text_unformatted(r.host.c_str());
             ImGui::TableNextColumn();
-            ImGui::Text("%d/4", r.players);
+            checked_text("%d/4", r.players);
             ImGui::TableNextColumn();
-            ImGui::TextColored(r.locked ? ImVec4(.89f,.76f,.39f,1) : ImVec4(.49f,.82f,.57f,1),
+            checked_text_colored(r.locked ? ImVec4(.89f,.76f,.39f,1) : ImVec4(.49f,.82f,.57f,1),
                                "%s%s", r.locked ? "Locked" : "Open", r.status == fsr::net::kRoomPlaying ? ", playing" : "");
         }
         ImGui::EndTable();
@@ -435,16 +532,16 @@ void OnlineWindow::draw_browser() {
     ImGui::SameLine();
     if (selected_room_ >= 0 && selected_room_ < int(rooms.size())) {
         const auto& selected = rooms[size_t(selected_room_)];
-        ImGui::TextDisabled("Selected: %s (%s)", selected.name.c_str(), selected.locked ? "Locked" : "Open");
+        checked_text_disabled("Selected: %s (%s)", selected.name.c_str(), selected.locked ? "Locked" : "Open");
     }
     ImGui::EndDisabled();
     ImGui::Spacing();
     ImGui::PushTextWrapPos(0);
     if (busy)
-        ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "The game's local wireless is on. Back out of the game's multiplayer "
+        checked_text_colored(ImVec4(1, 0.8f, 0.4f, 1), "The game's local wireless is on. Back out of the game's multiplayer "
                                                      "menu to join a room.");
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-    ImGui::TextWrapped("Everyone in a room plays together: join a room here first, then use the game's own "
+    checked_text_wrapped("Everyone in a room plays together: join a room here first, then use the game's own "
                        "multiplayer menu (Create a group / Join a group).");
     ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
@@ -458,13 +555,13 @@ void OnlineWindow::draw_room() {
         const float leave_w = ImGui::CalcTextSize("Leave room").x + ImGui::GetStyle().FramePadding.x * 2.f;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX());
         ImGui::PushFont(font_heading());
-        ImGui::TextColored(ImVec4(0.89f, 0.76f, 0.39f, 1), "Room \"Chambers Run\"");
+        checked_text_colored(ImVec4(0.89f, 0.76f, 0.39f, 1), "Room \"Chambers Run\"");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::PushFont(font_mono()); ImGui::TextDisabled("(3/4 players)"); ImGui::PopFont();
+        ImGui::PushFont(font_mono()); checked_text_disabled("(3/4 players)"); ImGui::PopFont();
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - leave_w);
         danger_button("Leave room");
-        ImGui::TextDisabled("Mods: %s", net::local_mod_summary().c_str());
+        checked_text_disabled("Mods: %s", net::local_mod_summary().c_str());
         if (ImGui::BeginTable("dev-seats", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
             ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, em * 2.8f);
             ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
@@ -475,7 +572,7 @@ void OnlineWindow::draw_room() {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.89f,.76f,.39f,1));
             ImGui::TableHeadersRow();
             ImGui::PopStyleColor(); ImGui::PopFont();
-            const char* names[] = {"Shabby (you) - room host", "Vatti", "Maple"};
+            const char* names[] = {"Shabby (you)", "Vatti", "Maple"};
             const int pings[] = {18, 34, 22};
             const ImU32 colors[] = {IM_COL32(56,168,86,255), IM_COL32(207,68,60,255), IM_COL32(60,120,208,255)};
             for (int i = 0; i < 3; ++i) {
@@ -484,12 +581,18 @@ void OnlineWindow::draw_room() {
                 ImVec2 p = ImGui::GetCursorScreenPos();
                 draw_gem(ImGui::GetWindowDrawList(), ImVec2(p.x + 5.f * ui, p.y + ImGui::GetTextLineHeight() * .5f), 5.f * ui, colors[i]);
                 ImGui::Dummy(ImVec2(12.f * ui, ImGui::GetTextLineHeight()));
-                ImGui::SameLine(); ImGui::PushFont(font_mono()); ImGui::Text("%d", i + 1); ImGui::PopFont();
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(names[i]);
-                ImGui::TableNextColumn(); ImGui::PushFont(font_mono()); ImGui::Text("%d ms", pings[i]); ImGui::PopFont();
-                ImGui::TableNextColumn(); ImGui::TextColored(i == 2 ? ImVec4(.5f,.9f,.6f,1) : ImVec4(.58f,.55f,.48f,1), "%s", i == 2 ? "direct" : i == 1 ? "relay" : "—");
+                ImGui::SameLine(); ImGui::PushFont(font_mono()); checked_text("%d", i + 1); ImGui::PopFont();
+                ImGui::TableNextColumn(); checked_text_unformatted(names[i]);
                 ImGui::TableNextColumn();
-                if (i == 0) ImGui::TextDisabled("Host");
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui);
+                ImGui::PushFont(font_mono_small());
+                ImGui::SetWindowFontScale(.7f);
+                checked_text("%d ms", pings[i]);
+                ImGui::SetWindowFontScale(1.f);
+                ImGui::PopFont();
+                ImGui::TableNextColumn(); checked_text_colored(i == 2 ? ImVec4(.5f,.9f,.6f,1) : ImVec4(.58f,.55f,.48f,1), "%s", i == 2 ? "direct" : i == 1 ? "relay" : "—");
+                ImGui::TableNextColumn();
+                if (i == 0) checked_text_disabled("Host");
                 else {
                     danger_button("Remove");
                 }
@@ -497,23 +600,23 @@ void OnlineWindow::draw_room() {
             ImGui::EndTable();
         }
         ImGui::Separator();
-        ImGui::Text("Group playing: 3 players, input delay 2 frames (33 ms)");
-        ImGui::TextWrapped("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
+        checked_text("Group playing: 3 players, input delay 2 frames (33 ms)");
+        checked_text_wrapped("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
         return;
     }
     if (c.reconnecting())
-        ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "Lost the relay: reconnecting...");
-    ImGui::Text("Room \"%s\"", c.room().c_str());
+        checked_text_colored(ImVec4(1, 0.7f, 0.4f, 1), "Lost the relay: reconnecting...");
+    checked_text("Room \"%s\"", c.room().c_str());
     ImGui::SameLine();
     if (danger_button("Leave room")) {
         if (net::group_active()) want_leave_ = true;
         else c.leave();
     }
     // [MODS] Show active mod status and warn immediately if any peer in the room has mismatched mods.
-    ImGui::TextDisabled("Mods: %s", net::local_mod_summary().c_str());
+    checked_text_disabled("Mods: %s", net::local_mod_summary().c_str());
     if (net::any_mod_mismatch()) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
+        checked_text_colored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
                            "Mod mismatch: players whose mods differ cannot join the same group.");
         ImGui::PopTextWrapPos();
     }
@@ -543,7 +646,7 @@ void OnlineWindow::draw_room() {
                 kq9e::draw_gem(dl, ImVec2(p.x + r, p.y + (14.f * ui_scale())), r, seat_cols[s]);
                 ImGui::Dummy(ImVec2(r * 2.f + 4.f, ImGui::GetTextLineHeight()));
                 ImGui::SameLine();
-                ImGui::Text("%d", s + 1);
+                checked_text("%d", s + 1);
             }
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
@@ -558,52 +661,55 @@ void OnlineWindow::draw_room() {
                 std::string with_you = base;
                 if (s == c.seat()) with_you += " (you)";
                 if (ImGui::CalcTextSize(with_you.c_str()).x <= avail) {
-                    ImGui::TextUnformatted(base.c_str());
+                    checked_text_unformatted(base.c_str());
                     if (s == c.seat()) {
                         ImGui::SameLine(0.f, 4.f * ui_scale());
                         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-                        ImGui::TextUnformatted("(you)");
+                        checked_text_unformatted("(you)");
                         ImGui::PopStyleColor();
                     }
                     if (s == c.host_seat()) {
                         ImGui::SameLine(0.f, 4.f * ui_scale());
-                        ImGui::TextDisabled("- room host");
+                        checked_text_disabled("- room host");
                     }
                     if (mod_mismatch) {
                         ImGui::SameLine(0.f, 4.f * ui_scale());
-                        ImGui::TextColored(ImVec4(1.f, 0.55f, 0.35f, 1.f), "[mod mismatch]");
+                        checked_text_colored(ImVec4(1.f, 0.55f, 0.35f, 1.f), "[mod mismatch]");
                     }
                 } else if (ImGui::CalcTextSize(base.c_str()).x <= avail) {
-                    ImGui::TextUnformatted(base.c_str());
+                    checked_text_unformatted(base.c_str());
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", full.c_str());
                 } else {
                     std::string t = base;
                     while (!t.empty() && ImGui::CalcTextSize((t + "...").c_str()).x > avail) t.pop_back();
                     t += "...";
-                    ImGui::TextUnformatted(t.c_str());
+                    checked_text_unformatted(t.c_str());
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", full.c_str());
                 }
             }
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            if (c.seat_away(s) > 0) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "away");
+            if (c.seat_away(s) > 0) checked_text_colored(ImVec4(1, 0.6f, 0.4f, 1), "away");
             else if (c.seat_ping(s) >= 0) {
-                ImGui::PushFont(font_mono()); ImGui::SetWindowFontScale(0.85f);
-                ImGui::Text("%d ms", c.seat_ping(s));
-                ImGui::SetWindowFontScale(1.f); ImGui::PopFont();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * ui_scale());
+                ImGui::PushFont(font_mono_small());
+                ImGui::SetWindowFontScale(.7f);
+                checked_text("%d ms", c.seat_ping(s));
+                ImGui::SetWindowFontScale(1.f);
+                ImGui::PopFont();
             }
-            else ImGui::TextDisabled("...");
+            else checked_text_disabled("...");
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Round trip to the relay.");
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
             if (s != c.seat()) {
                 if (c.direct(s)) {
-                    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.6f, 1), "direct");
+                    checked_text_colored(ImVec4(0.5f, 0.9f, 0.6f, 1), "direct");
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Your packets go straight to this player (round trip %d ms), not through the relay.",
                                           c.direct_rtt(s));
                 } else {
-                    ImGui::TextDisabled("relay");
+                    checked_text_disabled("relay");
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Packets to this player go through the relay (a direct path did not work,\n"
                                           "or is still being tried).");
@@ -620,9 +726,9 @@ void OnlineWindow::draw_room() {
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
                 if (begin_themed_modal("Remove player?", "Remove player?")) {
                     ImGui::PushTextWrapPos(0);
-                    ImGui::TextWrapped("Remove %s from the room?", kick_name_.c_str());
-                    ImGui::TextWrapped("They cannot come back to this room for 30 minutes.");
-                    if (net::group_active()) ImGui::TextWrapped("The group playing now ends.");
+                    checked_text_wrapped("Remove %s from the room?", kick_name_.c_str());
+                    checked_text_wrapped("They cannot come back to this room for 30 minutes.");
+                    if (net::group_active()) checked_text_wrapped("The group playing now ends.");
                     ImGui::PopTextWrapPos();
                     if (ImGui::Button("Remove")) {
                         net::client().kick(kick_seat_);
@@ -650,43 +756,43 @@ void OnlineWindow::draw_room() {
     ImGui::PushTextWrapPos(0);
     const bool playing = net::group_delay() > 0;
     if (playing) {
-        ImGui::Text("Group playing: %d players, input delay %d frames (%d ms)", net::group_players(),
+        checked_text("Group playing: %d players, input delay %d frames (%d ms)", net::group_players(),
                     net::group_delay(), net::group_delay() * 1000 / 60);
     } else {
         const int d = net::auto_delay();
-        ImGui::Text("Input delay for a new group: %d frames (%d ms)", d, d * 1000 / 60);
+        checked_text("Input delay for a new group: %d frames (%d ms)", d, d * 1000 / 60);
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Set automatically from everyone's ping when the group is made. Each button press takes\n"
                           "this long to show up, for everyone alike; if the network gets slower than this, the game\n"
                           "slows down rather than breaking.");
     if (playing && net::rollback_active()) {
-        ImGui::TextWrapped("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
+        checked_text_wrapped("Rollback: your buttons respond at once, the others' are guessed until they arrive.");
     } else if (!playing && net::rollback_for_new_group()) {
-        ImGui::TextDisabled("Rollback for a new group: every player here has it.");
+        checked_text_disabled("Rollback for a new group: every player here has it.");
     } else if (net::rollback_too_slow()) {
-        ImGui::TextDisabled("Rollback is off: this PC could not keep up with it.");
+        checked_text_disabled("Rollback is off: this PC could not keep up with it.");
     }
     if (!playing)
-        ImGui::TextDisabled("Start the game's multiplayer: one player chooses Create a group, the others Join a group.");
+        checked_text_disabled("Start the game's multiplayer: one player chooses Create a group, the others Join a group.");
     ImGui::PopTextWrapPos();
 }
 
 void OnlineWindow::draw_chat() {
     const float em = ImGui::GetFontSize();
     if (dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost") {
-        const float ui = ui_scale();
-        const float chat_h = std::max(120.f * ui, ImGui::GetMainViewport()->WorkSize.y * .44f);
+        const float input_h = ImGui::GetFrameHeightWithSpacing();
+        const float chat_h = std::max(0.f, ImGui::GetContentRegionAvail().y - input_h);
         ImGui::BeginChild("dev-chat", ImVec2(0, chat_h), ImGuiChildFlags_Borders);
-        ImGui::TextDisabled("You joined \"Chambers Run\".");
-        ImGui::TextDisabled("Vatti joined the room.");
-        ImGui::TextDisabled("Maple joined the room.");
+        checked_text_disabled("You joined \"Chambers Run\".");
+        checked_text_disabled("Vatti joined the room.");
+        checked_text_disabled("Maple joined the room.");
         const char* speakers[] = {"Shabby", "Vatti", "Maple"};
         const char* messages[] = {"Welcome! Everyone on the v0.2.0 build?", "Yep, clean save ready. Heading to Chambers of Insight first.", "Standing on the right warp pad set now!"};
         const ImVec4 colors[] = {ImVec4(.46f,.85f,.56f,1), ImVec4(.95f,.52f,.49f,1), ImVec4(.55f,.76f,1,1)};
-        for (int i = 0; i < 3; ++i) { ImGui::TextColored(colors[i], "%s:", speakers[i]); ImGui::SameLine(); ImGui::TextWrapped("%s", messages[i]); }
+        for (int i = 0; i < 3; ++i) { checked_text_colored(colors[i], "%s:", speakers[i]); ImGui::SameLine(); checked_text_wrapped("%s", messages[i]); }
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.95f,.45f,.45f,1));
-        ImGui::TextWrapped("Connection to the relay lost. Reconnecting...");
+        checked_text_wrapped("Connection to the relay lost. Reconnecting...");
         ImGui::PopStyleColor();
         ImGui::EndChild();
         ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 4);
@@ -700,7 +806,7 @@ void OnlineWindow::draw_chat() {
     if (ImGui::BeginChild("chat", ImVec2(0, -input_h), ImGuiChildFlags_None)) {
         ImGui::PushTextWrapPos(0);
         for (const auto& l : lines) {
-            if (l.system) ImGui::TextDisabled("%s", l.text.c_str());
+            if (l.system) checked_text_disabled("%s", l.text.c_str());
             else {
                 NetClient& c = net::client();
                 int seat = -1;
@@ -713,9 +819,9 @@ void OnlineWindow::draw_chat() {
                                                          ImVec4(0xC4 / 255.f, 0x97 / 255.f, 0xF2 / 255.f, 1.f) };
                     col = seat_cols[seat];
                 }
-                ImGui::TextColored(col, "%s:", l.who.c_str());
+                checked_text_colored(col, "%s:", l.who.c_str());
                 ImGui::SameLine();
-                ImGui::TextUnformatted(l.text.c_str());
+                checked_text_unformatted(l.text.c_str());
             }
         }
         ImGui::PopTextWrapPos();
@@ -762,27 +868,27 @@ void OnlineWindow::draw_hold() {
         ImGui::PushFont(font_heading());
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0xF2 / 255.f, 0x73 / 255.f, 0x73 / 255.f, 1.f));
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.f);
-        ImGui::TextUnformatted("CONNECTION TO THE RELAY LOST.");
-        ImGui::TextUnformatted("RECONNECTING...");
+        checked_text_unformatted("CONNECTION TO THE RELAY LOST.");
+        checked_text_unformatted("RECONNECTING...");
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
         ImGui::PopFont();
         ImGui::PushTextWrapPos(em * 24);
-        ImGui::TextUnformatted("The game is paused for everyone until this console is back.");
+        checked_text_unformatted("The game is paused for everyone until this console is back.");
         ImGui::PopTextWrapPos();
         // boxed countdown row
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0x12 / 255.f, 0x16 / 255.f, 0x1F / 255.f, 1.f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0x4A / 255.f, 0x41 / 255.f, 0x2A / 255.f, 1.f));
         if (ImGui::BeginChild("##cd", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
             ImGui::PushFont(font_mono());
-            ImGui::TextColored(ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f), "0:48");
+            checked_text_colored(ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f), "0:48");
             ImGui::PopFont();
             ImGui::SameLine();
-            ImGui::TextDisabled("then the group ends");
+            checked_text_disabled("then the group ends");
         }
         ImGui::EndChild();
         ImGui::PopStyleColor(2);
-        danger_button("Return to lobby"); ImGui::SameLine(); ImGui::TextDisabled("or hold Start (1.5s)");
+        danger_button("Return to lobby"); ImGui::SameLine(); checked_text_disabled("or hold Start (1.5s)");
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
@@ -807,22 +913,22 @@ void OnlineWindow::draw_hold() {
                                         ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing);
     ImGui::PushTextWrapPos(em * 22);
     if (h.kind == net::HoldKind::Away) {
-        ImGui::Text("Waiting for %s...", h.who.c_str());
-        ImGui::TextDisabled("Their connection dropped. The game is paused for everyone until they are back.");
+        checked_text("Waiting for %s...", h.who.c_str());
+        checked_text_disabled("Their connection dropped. The game is paused for everyone until they are back.");
     } else {
-        ImGui::TextColored(ImVec4(0xF2 / 255.f, 0x84 / 255.f, 0x7E / 255.f, 1.f), "Connection to the relay lost. Reconnecting...");
-        ImGui::TextDisabled("The game is paused for everyone until this console is back.");
+        checked_text_colored(ImVec4(0xF2 / 255.f, 0x84 / 255.f, 0x7E / 255.f, 1.f), "Connection to the relay lost. Reconnecting...");
+        checked_text_disabled("The game is paused for everyone until this console is back.");
     }
     ImGui::PopTextWrapPos();
-    ImGui::Text("%d:%02d", h.seconds_left / 60, h.seconds_left % 60);
+    checked_text("%d:%02d", h.seconds_left / 60, h.seconds_left % 60);
     ImGui::SameLine();
-    ImGui::TextDisabled("then the group ends");
+    checked_text_disabled("then the group ends");
     if (ImGui::Button("Return to lobby")) net::return_to_lobby();
     ImGui::SameLine();
     if (hold_progress > 0)
         ImGui::ProgressBar(hold_progress, ImVec2(em * 6, 0), "");
     else
-        ImGui::TextDisabled("or hold Start");
+        checked_text_disabled("or hold Start");
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(h.kind == net::HoldKind::Away ? "Stop waiting: the game's session ends for everyone (you stay in the room)."
                                                        : "Stop waiting: the game's session ends on this console.");
@@ -882,14 +988,14 @@ void OnlineWindow::draw_popups() {
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (begin_themed_modal("Create room", "Create room")) {
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Room name");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Room name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##room-name", room_name_, sizeof room_name_);
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Password");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Password");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##room-password", "none (open room)", password_, sizeof password_, ImGuiInputTextFlags_Password);
         ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("Up to 4 players. Same build and matching mods required.");
+        checked_text_disabled("Up to 4 players. Same build and matching mods required.");
         ImGui::PopTextWrapPos();
         ImGui::BeginDisabled(room_name_[0] == 0);
         if (primary_button("Create")) {
@@ -914,9 +1020,9 @@ void OnlineWindow::draw_popups() {
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (begin_themed_modal("Room password", "Room password")) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextWrapped("\"%s\" is locked.", join_room_.c_str());
+        checked_text_wrapped("\"%s\" is locked.", join_room_.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Password");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Password");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         const bool enter = ImGui::InputText("##password", password_, sizeof password_,
@@ -944,13 +1050,13 @@ void OnlineWindow::draw_popups() {
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (begin_themed_modal("Relay", "Relay")) {
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Name");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##relay-name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Address");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Address");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##relay-host", "host name or IP", relay_host_, sizeof relay_host_);
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Port");
+        ImGui::AlignTextToFramePadding(); checked_text_unformatted("Port");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputInt("##relay-port", &relay_port_, 0);
         relay_port_ = std::clamp(relay_port_, 1, 65535);
@@ -994,7 +1100,7 @@ void OnlineWindow::draw_popups() {
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (begin_themed_modal("Leave room?", "Leave room?")) {
         ImGui::PushTextWrapPos(em * 20);
-        ImGui::TextUnformatted("A group is playing. Leaving ends the game's multiplayer session for everyone in it.");
+        checked_text_unformatted("A group is playing. Leaving ends the game's multiplayer session for everyone in it.");
         ImGui::PopTextWrapPos();
         if (ImGui::Button("Leave")) {
             c.leave();
