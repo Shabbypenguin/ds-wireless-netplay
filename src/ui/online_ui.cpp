@@ -138,9 +138,9 @@ void OnlineWindow::draw() {
     const float em = ImGui::GetFontSize();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 8, vp->WorkPos.y + 8), ImGuiCond_FirstUseEver, ImVec2(1.f, 0.f));
-    ImGui::SetNextWindowSize(ImVec2(em * 24, em * 26), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(em * 32, em * 36), ImGuiCond_FirstUseEver);
     // No keyboard navigation inside: the game's keys must not press its buttons (text boxes still take typing).
-    if (!ImGui::Begin("Online play", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs)) {
+    if (!ImGui::Begin("      Online play", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs)) {
         ImGui::End();
         return;
     }
@@ -242,7 +242,11 @@ void OnlineWindow::draw_browser() {
         if (ImGui::Button("Cancel")) c.leave();
         return;
     }
-    if (c.room_state() == NetClient::RoomState::Refused) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", c.error().c_str());
+    if (c.room_state() == NetClient::RoomState::Refused) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", c.error().c_str());
+        ImGui::PopTextWrapPos();
+    }
 
     const auto& rooms = c.rooms();
     const bool heard = c.rooms_time_ms() != 0 && t - c.rooms_time_ms() < 10000;
@@ -251,10 +255,10 @@ void OnlineWindow::draw_browser() {
                                               : "Rooms on this relay:");
     if (ImGui::BeginTable("rooms", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                           ImVec2(0, em * 11))) {
-        ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 3.5f);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
+        ImGui::TableSetupColumn("Room", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Host", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, em * 4.0f);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableHeadersRow();
         for (int i = 0; i < int(rooms.size()); i++) {
             const net::RoomInfo& r = rooms[size_t(i)];
@@ -302,8 +306,10 @@ void OnlineWindow::draw_browser() {
     if (busy)
         ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "The game's local wireless is on. Back out of the game's multiplayer "
                                                      "menu to join a room.");
-    ImGui::TextDisabled("Everyone in a room plays together: join a room here first, then use the game's own "
-                        "multiplayer menu (Create a group / Join a group).");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+    ImGui::TextWrapped("Everyone in a room plays together: join a room here first, then use the game's own "
+                       "multiplayer menu (Create a group / Join a group).");
+    ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
 }
 
@@ -356,7 +362,18 @@ void OnlineWindow::draw_room() {
             if (s == c.host_seat()) n += " - room host";
             // [MODS] Flag peers with mismatched mod hashes right in the room roster.
             if (s != c.seat() && net::peer_mod_known(s) && !net::peer_mod_match(s)) n += " [mod mismatch]";
-            ImGui::TextUnformatted(n.c_str());
+            {
+                const float avail = ImGui::GetContentRegionAvail().x;
+                if (ImGui::CalcTextSize(n.c_str()).x > avail) {
+                    std::string t = n;
+                    while (!t.empty() && ImGui::CalcTextSize((t + "...").c_str()).x > avail) t.pop_back();
+                    t += "...";
+                    ImGui::TextUnformatted(t.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", n.c_str());
+                } else {
+                    ImGui::TextUnformatted(n.c_str());
+                }
+            }
             ImGui::TableNextColumn();
             if (c.seat_away(s) > 0) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "away");
             else if (c.seat_ping(s) >= 0) ImGui::Text("%d ms", c.seat_ping(s));
@@ -386,9 +403,11 @@ void OnlineWindow::draw_room() {
                 ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
                 if (ImGui::BeginPopupModal("Remove player?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                    ImGui::Text("Remove %s from the room?", kick_name_.c_str());
-                    ImGui::TextDisabled("They cannot come back to this room for 30 minutes.");
-                    if (net::group_active()) ImGui::TextDisabled("The group playing now ends.");
+                    ImGui::PushTextWrapPos(0);
+                    ImGui::TextWrapped("Remove %s from the room?", kick_name_.c_str());
+                    ImGui::TextWrapped("They cannot come back to this room for 30 minutes.");
+                    if (net::group_active()) ImGui::TextWrapped("The group playing now ends.");
+                    ImGui::PopTextWrapPos();
                     if (ImGui::Button("Remove")) {
                         net::client().kick(kick_seat_);
                         ImGui::CloseCurrentPopup();
@@ -583,7 +602,9 @@ void OnlineWindow::draw_popups() {
     ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
     if (ImGui::BeginPopupModal("Room password", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("\"%s\" is locked.", join_room_.c_str());
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextWrapped("\"%s\" is locked.", join_room_.c_str());
+        ImGui::PopTextWrapPos();
         ImGui::SetNextItemWidth(em * 14);
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         const bool enter = ImGui::InputText("Password", password_, sizeof password_,
