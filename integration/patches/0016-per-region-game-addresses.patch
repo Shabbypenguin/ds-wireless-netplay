@@ -1,0 +1,124 @@
+From cc13754ca814a8fdf56c7fd79944e7ab9d654335 Mon Sep 17 00:00:00 2001
+From: Shabbypenguin <Shabbypenguin@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:44:16 -0500
+Subject: [PATCH] fix(netplay): every game address the netplay code uses is
+ chosen per region
+
+The link-frame read, the desync masks, the entity-pool bounds and the diagnostic reads
+came from the USA build, so a European game was checked against the wrong memory. They
+now come from the region table. USA hashes are unchanged (the stored baseline matches
+byte for byte) and the public-relay warp gate passes on both regions. One hash region
+still differs on EU; it is being traced.
+---
+ kq9e/kq9e_hooks.cpp | 70 +++++++++++++++++++++------------------------
+ 1 file changed, 33 insertions(+), 37 deletions(-)
+
+diff --git a/kq9e/kq9e_hooks.cpp b/kq9e/kq9e_hooks.cpp
+index 5f5a49f..d450820 100644
+--- a/kq9e/kq9e_hooks.cpp
++++ b/kq9e/kq9e_hooks.cpp
+@@ -14,29 +14,17 @@
+ #include "ntr/recomp.h"
+ 
+ namespace {
+-
+-struct GameAddresses {
+-    uint32_t irq_table, irq_thread_switch;
+-    uint32_t link_frame, link_state, input_ring, pad_now, pad_trig;
+-    uint32_t guest_call_0, guest_call_1, guest_call_2, guest_call_3, copy8;
+-    uint32_t wm_step, wm_status, svc_wait, svc_crc;
+-};
+-constexpr GameAddresses kUsa{
+-    0x02FE0020, 0x01FF8148, 0x0212C518, 0x0212C988, 0x02134C90, 0x0212C564, 0x0212C56C,
+-    0x020909A8, 0x0208DA2C, 0x0208DE34, 0x02092190, 0x02015AC8, 0x02020564, 0x021CC860,
+-    0x02004146, 0x020044AA};
+-constexpr GameAddresses kEurope{
+-    0x02FE0020, 0x01FF8148, 0x0212C538, 0x0212C9A8, 0x02134CB0, 0x0212C584, 0x0212C58C,
+-    0x020909C8, 0x0208DA4C, 0x0208DE54, 0x020921B0, 0x02015AC8, 0x02020564, 0x021CC880,
+-    0x020046B8, 0x0200457C};
+-const GameAddresses* g_addresses = &kUsa;
++const kq9e::GameAddresses* g_addresses = &kq9e::kUsaGameAddresses;
+ 
+ }  // namespace
+ 
+ extern "C" void kq9e_os_irq_handler(NtrCpu* c) { ntr::nitro::irq_handler(c, g_addresses->irq_table, g_addresses->irq_thread_switch); }
+ // The ARM7's OS_IrqHandler (0x037C3DD0): IRQ tables 0x037E4F84 (IE/IF) and 0x037E4F48 (IE2/IF2), registers saved at
+ // 0x037FC4C8, OS_IrqHandler_ThreadSwitch at 0x037C3E90 (the addresses in its literal pool).
+-extern "C" void kq9e_arm7_irq_handler(NtrCpu* c) { ntr::arm7::irq_dispatch(c, 0x037E4F84, 0x037E4F48, 0x037FC4C8, 0x037C3E90); }
++extern "C" void kq9e_arm7_irq_handler(NtrCpu* c) {
++    ntr::arm7::irq_dispatch(c, g_addresses->arm7_irq_ie_if, g_addresses->arm7_irq_ie2_if2,
++                            g_addresses->arm7_irq_registers, g_addresses->arm7_irq_thread_switch);
++}
+ 
+ // ---- Netplay research: the game's input delay ----
+ // The link code keeps a 16-frame ring of every player's buttons (0x02134C90, 0x20 bytes per player; 0xC000 = none
+@@ -215,7 +203,8 @@ extern "C" int kq9e_wm_step_datasharing(NtrCpu* c) {
+     g_in_step = false;
+     uint32_t res = c->r[0];
+     if (trace) {
+-        std::fprintf(trace, "%llu frame %u ret %u send ", (unsigned long long)g_steps, ntr_rd32(c, 0x027FFC3C), res);
++        std::fprintf(trace, "%llu frame %u ret %u send ", (unsigned long long)g_steps,
++                     ntr_rd32(c, g_addresses->ds_trace_frame), res);
+         for (uint8_t b : sent) std::fprintf(trace, "%02x", b);
+     }
+     if (!g_extra) {
+@@ -251,33 +240,40 @@ extern "C" int kq9e_wm_step_datasharing(NtrCpu* c) {
+ 
+ 
+ // BIOS call wrappers in the encrypted secure area (hooks.txt): svc N, then return.
+-extern "C" void kq9e_svc_BitUnPack(NtrCpu* c) { ntr_swi(c, 0x10, 0x0200406eu); }
+-extern "C" void kq9e_svc_Div(NtrCpu* c) { ntr_swi(c, 0x09, 0x020040d8u); }
++static void call_swi(NtrCpu* c, uint8_t swi, uint32_t address, const char* name) {
++    if (!address) {
++        std::fprintf(stderr, "unmapped secure-area wrapper invoked: %s for this game region\n", name);
++        std::abort();
++    }
++    ntr_swi(c, swi, address);
++}
++extern "C" void kq9e_svc_BitUnPack(NtrCpu* c) { call_swi(c, 0x10, g_addresses->unmapped_svc_wrappers[0], "BitUnPack"); }
++extern "C" void kq9e_svc_Div(NtrCpu* c) { call_swi(c, 0x09, g_addresses->unmapped_svc_wrappers[1], "Div"); }
+ extern "C" void kq9e_svc_WaitByLoop(NtrCpu* c) { ntr_swi(c, 0x03, g_addresses->svc_wait); }
+-extern "C" void kq9e_svc_RLUnCompReadByCallbackWrite16bit(NtrCpu* c) { ntr_swi(c, 0x15, 0x020041a6u); }
+-extern "C" void kq9e_svc_CpuSet(NtrCpu* c) { ntr_swi(c, 0x0b, 0x02004224u); }
+-extern "C" void kq9e_svc_CpuFastSet(NtrCpu* c) { ntr_swi(c, 0x0c, 0x020042a4u); }
+-extern "C" void kq9e_svc_HuffUnCompReadByCallback(NtrCpu* c) { ntr_swi(c, 0x13, 0x02004302u); }
+-extern "C" void kq9e_svc_RLUnCompReadNormalWrite8bit(NtrCpu* c) { ntr_swi(c, 0x14, 0x0200437au); }
+-extern "C" void kq9e_svc_LZ77UnCompReadByCallbackWrite16bit(NtrCpu* c) { ntr_swi(c, 0x12, 0x020043d4u); }
+-extern "C" void kq9e_svc_SoftReset(NtrCpu* c) { ntr_swi(c, 0x00, 0x0200443cu); }
++extern "C" void kq9e_svc_RLUnCompReadByCallbackWrite16bit(NtrCpu* c) { call_swi(c, 0x15, g_addresses->unmapped_svc_wrappers[2], "RLUnCompReadByCallbackWrite16bit"); }
++extern "C" void kq9e_svc_CpuSet(NtrCpu* c) { call_swi(c, 0x0b, g_addresses->unmapped_svc_wrappers[3], "CpuSet"); }
++extern "C" void kq9e_svc_CpuFastSet(NtrCpu* c) { call_swi(c, 0x0c, g_addresses->unmapped_svc_wrappers[4], "CpuFastSet"); }
++extern "C" void kq9e_svc_HuffUnCompReadByCallback(NtrCpu* c) { call_swi(c, 0x13, g_addresses->unmapped_svc_wrappers[5], "HuffUnCompReadByCallback"); }
++extern "C" void kq9e_svc_RLUnCompReadNormalWrite8bit(NtrCpu* c) { call_swi(c, 0x14, g_addresses->unmapped_svc_wrappers[6], "RLUnCompReadNormalWrite8bit"); }
++extern "C" void kq9e_svc_LZ77UnCompReadByCallbackWrite16bit(NtrCpu* c) { call_swi(c, 0x12, g_addresses->unmapped_svc_wrappers[7], "LZ77UnCompReadByCallbackWrite16bit"); }
++extern "C" void kq9e_svc_SoftReset(NtrCpu* c) { call_swi(c, 0x00, g_addresses->unmapped_svc_wrappers[8], "SoftReset"); }
+ extern "C" void kq9e_svc_GetCRC16(NtrCpu* c) { ntr_swi(c, 0x0e, g_addresses->svc_crc); }
+-extern "C" void kq9e_svc_Mod(NtrCpu* c) { ntr_swi(c, 0x09, 0x020044fcu); c->r[0] = c->r[1]; }
+-extern "C" void kq9e_svc_IntrWait(NtrCpu* c) { ntr_swi(c, 0x04, 0x02004558u); }
+-extern "C" void kq9e_svc_IsDebugger(NtrCpu* c) { ntr_swi(c, 0x0f, 0x020045c6u); }
+-extern "C" void kq9e_svc_Halt(NtrCpu* c) { ntr_swi(c, 0x06, 0x02004640u); }
+-extern "C" void kq9e_svc_VBlankIntrWait(NtrCpu* c) { c->r[2] = 0; ntr_swi(c, 0x05, 0x020046bcu); }
+-extern "C" void kq9e_svc_Sqrt(NtrCpu* c) { ntr_swi(c, 0x0d, 0x02004728u); }
+-extern "C" void kq9e_svc_LZ77UnCompReadNormalWrite8bit(NtrCpu* c) { ntr_swi(c, 0x11, 0x02004798u); }
++extern "C" void kq9e_svc_Mod(NtrCpu* c) { call_swi(c, 0x09, g_addresses->unmapped_svc_wrappers[9], "Mod"); c->r[0] = c->r[1]; }
++extern "C" void kq9e_svc_IntrWait(NtrCpu* c) { call_swi(c, 0x04, g_addresses->unmapped_svc_wrappers[10], "IntrWait"); }
++extern "C" void kq9e_svc_IsDebugger(NtrCpu* c) { call_swi(c, 0x0f, g_addresses->unmapped_svc_wrappers[11], "IsDebugger"); }
++extern "C" void kq9e_svc_Halt(NtrCpu* c) { call_swi(c, 0x06, g_addresses->unmapped_svc_wrappers[12], "Halt"); }
++extern "C" void kq9e_svc_VBlankIntrWait(NtrCpu* c) { c->r[2] = 0; call_swi(c, 0x05, g_addresses->unmapped_svc_wrappers[13], "VBlankIntrWait"); }
++extern "C" void kq9e_svc_Sqrt(NtrCpu* c) { call_swi(c, 0x0d, g_addresses->unmapped_svc_wrappers[14], "Sqrt"); }
++extern "C" void kq9e_svc_LZ77UnCompReadNormalWrite8bit(NtrCpu* c) { call_swi(c, 0x11, g_addresses->unmapped_svc_wrappers[15], "LZ77UnCompReadNormalWrite8bit"); }
+ 
+ namespace kq9e {
+ 
+ void set_game_code(const char* game_code) {
+-    if (!game_code) return;
+-    if (std::memcmp(game_code, "KQ9V", 4) == 0) g_addresses = &kEurope;
+-    else g_addresses = &kUsa;
++    if (game_code) g_addresses = &game_addresses_for_code(game_code);
+ }
+ 
++const GameAddresses& game_addresses() { return *g_addresses; }
++
+ void* find_hook(const char* name) {
+     fsr::net::init_from_env();  // online play's frame clock; KQ9E_NET joins a room for testing
+     struct Hook {

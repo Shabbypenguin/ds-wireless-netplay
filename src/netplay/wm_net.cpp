@@ -38,12 +38,14 @@
 #include "ntr/runtime.hpp"
 #include "protocol.hpp"
 #include "region_compat.hpp"
+#include "../kq9e_hooks.hpp"
 
 namespace fsr::net {
 
 namespace {
 
 unsigned g_game_region_tag = 1;
+const kq9e::GameAddresses* g_addresses = &kq9e::kUsaGameAddresses;
 uint64_t tagged_mod_hash(uint64_t hash) {
     return (uint64_t(g_game_region_tag) << 62) | (hash & kModHashPayloadMask);
 }
@@ -55,7 +57,6 @@ static uint64_t now_us();  // forward declaration (defined later in this TU)
 static bool rbdbg_on();  // forward declaration (defined later in this TU)
 
 // ---- constants ----
-constexpr uint32_t kBusyFlag = 0x02FFFF96;  // bit 0: a callback is in the buffer (ARM9 clears it)
 constexpr uint32_t kTagWm = 10;
 
 enum Api : uint16_t {
@@ -77,7 +78,7 @@ constexpr int kMaxAids = 4;
 // A WMBssDesc as a real parent's beacon produced it (only bssid and the game info change).
 constexpr uint32_t kBssTemplate[] = {
     0x00800033, 0x00000000, 0x00000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x00030021, 0x00d50003, 0x00010002, 0x00000000,
-    0x00000026, 0x00010001, 0x00401345, 0x01160014, 0x003800e4,
+    0x00000026, 0x00010001, 0x00000000, 0x01160014, 0x003800e4,
 };
 
 // The desync check: these blocks of main RAM (game state, the same on every console) are hashed every second, in
@@ -94,35 +95,8 @@ constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (FSR_NET_RBDBG=1): cap on blo
 
 // Excluded half-open byte ranges [begin, end) inside kDesyncBlocks. These hold proven per-console presentation
 // state written on branches gated by the local player AID (0x0212C4E4) while surrounding memory is shared sim state.
-struct HashMaskRange {
-    uint32_t begin;   // inclusive
-    uint32_t end;     // exclusive (for strided ranges, exclusive end of the pool)
-    uint32_t stride;  // 0 = single contiguous [begin, end); >0 = len bytes at begin + n * stride
-    uint32_t len;     // bytes per stride when stride > 0
-};
-constexpr HashMaskRange kHashMask[] = {
-    // Entity-pool byte +24 for each 0x80 slot across 0x0212F870..0x02134870: written at 0x02130208 on an
-    // AID-gated branch and never read by simulation code (per-console presentation state).
-    {0x0212F870u + 24u, 0x02134870u, 0x80u, 1u},
-    // HUD/popup structs (0x0216EF9C..0x0216EFF0, padded to 0x0216F000): per-console UI state in region 63.
-    {0x0216EF9Cu, 0x0216F000u, 0u, 0u},
-    // VBlank VRAM DMA queue (0x0212CC90..0x0212CE90): double-buffered queue of 11-byte descriptors
-    // (u8 cmd, u32 src, u32 dst, u16 len) appended by fn_main_02084590 on an AID-gated branch and
-    // drained to VRAM during VBlank by fn_main_02080ca4; never read by simulation code.
-    {0x0212CC90u, 0x0212CE90u, 0u, 0u},
-    // Local SFX playback state (0x02176218..0x021762D8): SFX id at +4 plus three 0x40-byte audio
-    // state structs and an 8-byte sub-struct, written by fn_main_0208d240 on an AID-gated branch;
-    // referenced only by the SFX trigger, the sound driver and init. Never read by simulation.
-    {0x02176218u, 0x021762D8u, 0u, 0u},
-    // Visible off-screen indicator pointer table (0x0212C818..0x0212C828): uint32_t[4], seat-indexed,
-    // filled by fn_main_0206305c (type 0x10 per-frame update) storing (flags & 3) ? entity : 0 at
-    // 0x0212C818 + (seat << 2). Word index is the seat, so it is per-console by construction
-    // (P1's word 0 vs P2's word 1). Referenced exactly once (the store) and never read by simulation.
-    {0x0212C818u, 0x0212C828u, 0u, 0u},
-};
-
 static bool is_hash_masked(uint32_t addr) {
-    for (const HashMaskRange& m : kHashMask) {
+    for (const auto& m : g_addresses->netplay.mask_ranges) {
         if (addr < m.begin || addr >= m.end) continue;
         if (m.stride == 0 || ((addr - m.begin) % m.stride) < m.len) return true;
     }
@@ -139,8 +113,8 @@ static inline uint8_t read_guest_u8(const NtrCpu* c, uint32_t addr) {
 // - subtype 0x01 (fn_main_020630cc -> fn_main_02076858(0x10, 1, seat)): per-remote-player indicator (+11 < 4).
 // Dynamically allocated in the 0x80-byte entity pool (0x0212F870..0x02134870) on an AID-gated branch (0x0212C4E4).
 static bool is_per_console_indicator_slot(const NtrCpu* c, uint32_t addr) {
-    static constexpr uint32_t kEntityPoolBegin = 0x0212F870u;
-    static constexpr uint32_t kEntityPoolEnd = 0x02134870u;
+    const uint32_t kEntityPoolBegin = g_addresses->netplay.entity_pool_begin;
+    const uint32_t kEntityPoolEnd = g_addresses->netplay.entity_pool_end;
     static constexpr uint32_t kEntitySlotSize = 0x80u;
     if (addr < kEntityPoolBegin || addr >= kEntityPoolEnd) return false;
     const uint32_t slot_base = kEntityPoolBegin + ((addr - kEntityPoolBegin) / kEntitySlotSize) * kEntitySlotSize;
@@ -743,14 +717,14 @@ public:
     // ---- delivery: one callback at a time, when the ARM9 has taken the previous one ----
     void deliver(NtrCpu* c) {
         if (queue.empty() || !cb_buf) return;
-        if (rd16(c, kBusyFlag) & 1) return;
+        if (rd16(c, g_addresses->netplay.busy_flag) & 1) return;
         Callback& cb = queue.front();
         for (auto& [off, v] : cb.status) wr32(c, status + off, v);
         for (auto& [off, v] : cb.status16) wr16(c, status + off, v);
         for (auto& [i, v] : cb.words) wr32(c, cb_buf + uint32_t(i) * 4, v);
-        wr16(c, kBusyFlag, rd16(c, kBusyFlag) | 1);
+        wr16(c, g_addresses->netplay.busy_flag, rd16(c, g_addresses->netplay.busy_flag) | 1);
         if (!ntr::nitro::ipc_send_from_arm7(c, kTagWm | (cb_buf << 6))) {
-            wr16(c, kBusyFlag, rd16(c, kBusyFlag) & ~1u);
+            wr16(c, g_addresses->netplay.busy_flag, rd16(c, g_addresses->netplay.busy_flag) & ~1u);
             return;  // FIFO full: try again later
         }
         queue.pop_front();
@@ -954,6 +928,7 @@ public:
     std::vector<uint8_t> bss_desc(NtrCpu* c) {
         std::vector<uint8_t> b(kBssDescSize, 0);
         for (size_t i = 0; i < std::size(kBssTemplate); i++) std::memcpy(&b[i * 4], &kBssTemplate[i], 4);
+        std::memcpy(&b[0x44], &g_addresses->netplay.group_id, sizeof(uint32_t));
         std::memcpy(&b[4], mac.data(), 6);
         if (pparam) {
             const uint32_t ggid = rd32(c, pparam + 8);
@@ -1938,7 +1913,7 @@ public:
                     return;
         }
         auto h = state_hashes(c);
-        if (rbdbg_on() && c) {
+        if (rbdbg_on() && c && g_addresses->netplay.rbdbg_swap_slots[0] != 0) {
             auto rd32 = [c](uint32_t a) -> uint32_t {
                 const uint8_t* page = c->read_pages[a >> 12];
                 if (!page) return 0;
@@ -1951,15 +1926,15 @@ public:
                 return page ? page[a & 0xFFF] : 0;
             };
             log("swaplog step %u slot0 %08x slot1 %08x ent0 %08x ent1 %08x\n",
-                ds_step, rd32(0x0212E578u), rd32(0x0212E608u),
-                rd32(0x0212CE90u + 40u), rd32(0x0212CE90u + 188u));
+                ds_step, rd32(g_addresses->netplay.rbdbg_swap_slots[0]), rd32(g_addresses->netplay.rbdbg_swap_slots[1]),
+                rd32(g_addresses->netplay.rbdbg_queue_end + 40u), rd32(g_addresses->netplay.rbdbg_queue_end + 188u));
             uint32_t permhash = 2166136261u;
             for (uint32_t i = 0; i < 64u; i++) {
-                permhash = (permhash ^ rd8(0x021349C8u + i)) * 16777619u;
+                permhash = (permhash ^ rd8(g_addresses->netplay.rbdbg_rng_counter + i)) * 16777619u;
             }
             log("rnglog step %u rng %08x permhash %08x idx %02x count %02x\n",
-                ds_step, rd32(0x0212C530u), permhash,
-                unsigned(rd8(0x0212C7A8u + 75u)), unsigned(rd8(0x0212C7A8u + 0u)));
+                ds_step, rd32(g_addresses->netplay.rbdbg_frame), permhash,
+                unsigned(rd8(g_addresses->netplay.rbdbg_input_base + 75u)), unsigned(rd8(g_addresses->netplay.rbdbg_input_base)));
         }
         if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
@@ -2340,7 +2315,7 @@ public:
             net.set_room_status(ds_running && players() > 1 && !dead ? kRoomPlaying : kRoomLobby);
         if (frame % 120 == 0)
             log("frame %d: state %u queue %zu busy %u ds %u step %u link frame %u\n", frame, state, queue.size(),
-                rd16(c, kBusyFlag) & 1u, ds_running, ds_step, rd32(c, 0x0212C518));
+                rd16(c, g_addresses->netplay.busy_flag) & 1u, ds_running, ds_step, rd32(c, g_addresses->link_frame));
         pump(c);
         if (parent && (state == kStParent || state == kStMpParent)) {
             if (--beacon_timer <= 0) {
@@ -2607,6 +2582,7 @@ int input_delay() {
 // [MODS] Public accessors for local & peer mod compatibility in UI and runtime.
 void set_game_region(const char* game_code) {
     g_game_region_tag = region_compat_hash(0, game_code) >> 62;
+    g_addresses = &kq9e::game_addresses_for_code(game_code);
     Service& s = svc();
     s.local_mod_hash = tagged_mod_hash(s.local_mod_hash);
 }
