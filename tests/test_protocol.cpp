@@ -154,6 +154,31 @@ int main() {
         CHECK(!fsr::net::should_accept_revision(b, a, 4, a, true)); // equals last applied (stale reorder)
         CHECK(!fsr::net::should_accept_revision(b, c, 4, a, true)); // equals last applied (stale reorder)
         CHECK(fsr::net::should_accept_revision(b, d, 4, a, true)); // different from both current and last applied
+
+        const uint32_t ah = fsr::net::payload_hash(a, 4);
+        CHECK(fsr::net::should_accept_revision_hash(a, b, 4, 0, false));
+        CHECK(!fsr::net::should_accept_revision_hash(a, c, 4, 0, false));
+        CHECK(!fsr::net::should_accept_revision_hash(b, a, 4, ah, true)); // stale reorder by hash
+        CHECK(fsr::net::should_accept_revision_hash(b, d, 4, ah, true));
+    }
+
+    // B+C: pure on_remote_revision decision table.
+    {
+        using A = fsr::net::RevisionAction;
+        const uint32_t oldh = fsr::net::payload_hash((const uint8_t*)"abcd", 4);
+        const uint32_t newh = fsr::net::payload_hash((const uint8_t*)"abce", 4);
+        auto d1 = fsr::net::on_remote_revision(true, false, newh, false, 0, true, true);
+        CHECK(d1.action == A::IgnoreSame);
+        auto d2 = fsr::net::on_remote_revision(false, true, newh, false, 0, true, true);
+        CHECK(d2.action == A::IgnoreTooOld);
+        auto d3 = fsr::net::on_remote_revision(false, false, oldh, true, oldh, true, true);
+        CHECK(d3.action == A::IgnoreStaleReorder);
+        auto d4 = fsr::net::on_remote_revision(false, false, newh, true, oldh, true, true);
+        CHECK(d4.action == A::Accept && d4.can_apply_correction);
+        auto d5 = fsr::net::on_remote_revision(false, false, newh, true, oldh, true, false);
+        CHECK(d5.action == A::Accept && !d5.can_apply_correction); // B: accept but no snapshot => cannot correct
+        auto d6 = fsr::net::on_remote_revision(false, false, newh, false, 0, false, false);
+        CHECK(d6.action == A::Accept && !d6.can_apply_correction);
     }
 
     if (failures) {

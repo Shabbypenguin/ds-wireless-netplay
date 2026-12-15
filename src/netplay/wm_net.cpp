@@ -292,6 +292,7 @@ public:
         std::array<std::array<uint8_t, kPayloadSize>, kMaxAids> p{};
     };
     std::map<uint32_t, Pred> preds;           // by set step (js)
+    std::map<uint32_t, uint32_t> superseded_rev; // (step<<8|aid) -> hash of payload superseded by an accepted correction
     uint32_t rb_target = UINT32_MAX;          // earliest set whose guess turned out wrong
     int rb_target_delay = 2;                 // ds_delay in effect when rb_target was set
     static constexpr uint32_t kRbWindow = 8;  // steps guessed ahead at most (then hold)
@@ -318,8 +319,15 @@ public:
         }
         return true;
     }
+    // Full prediction mode: may guess missing payloads.
     bool rb_mode() const {
         return rb_pref && rb_capable && !rb_disabled && !rb_too_slow && wm_online && ds_running && ds_step_known && group_rollback &&
+               !dead && (parent || connected);
+    }
+    // Correction mode: may still apply a peer's revised payload by rolling back to a saved snapshot,
+    // even when local prediction is off/slow. Does NOT permit guessing new payloads.
+    bool rb_can_correct() const {
+        return rb_capable && !rb_disabled && wm_online && ds_running && ds_step_known && group_rollback &&
                !dead && (parent || connected);
     }
 
@@ -1184,8 +1192,18 @@ public:
             if (ds_running && (uint32_t(ds_step - st) > 64u && uint32_t(ds_step - st) < 0x80000000u)) continue;  // long used
             StepData& sd = steps[st];
             if ((sd.present & (1u << aid)) && sd.p[aid] != pl && aid != my_aid_now()) {
+                // C: reject stale reordered UDP revision equal to a previously superseded value.
+                const uint32_t rev_key = (st << 8) | uint32_t(aid);
+                auto rh = superseded_rev.find(rev_key);
+                const bool has_prev = (rh != superseded_rev.end());
+                const uint32_t in_hash = payload_hash(pl.data(), pl.size());
+                if (has_prev && rh->second == in_hash) {
+                    continue; // stale reorder of an older revision
+                }
                 // A player's payload revised after its rollback (see ds_step_call). Used already: roll back to it.
+                const uint32_t old_hash = payload_hash(sd.p[aid].data(), sd.p[aid].size());
                 sd.p[aid] = pl;
+                superseded_rev[rev_key] = old_hash;
                 note_real_payload(aid, pl);
                 // Judge "already used" against the delay this set was consumed at. A set consumed on a
                 // guess records it in `preds`; one consumed from real payloads records it in StepData.
@@ -1195,11 +1213,16 @@ public:
                                      : (pit != preds.end() && pit->second.delay) ? pit->second.delay
                                      : ds_delay;
                 if (uint32_t(ds_step - st) > uint32_t(used_delay)) {
-                    if (rb_mode() && st < rb_target) {
-                        rb_target = st;
-                        rb_target_delay = used_delay;
+                    // B: accept correction when correction-capable (even if local guessing is off).
+                    // rollback_point() will apply if snapshot exists, or explicitly disable if not.
+                    if (rb_can_correct()) {
+                        if (st < rb_target) {
+                            rb_target = st;
+                            rb_target_delay = used_delay;
+                        }
+                    } else {
+                        log("a payload for step %u changed after it was used (desync)\n", st);
                     }
-                    else log("a payload for step %u changed after it was used (desync)\n", st);
                 }
                 continue;
             }
@@ -2260,7 +2283,15 @@ public:
             std::fprintf(trace, "\n");
             std::fflush(trace);
         }
-        if (js >= 64) steps.erase(steps.begin(), steps.lower_bound(js - 64));
+        if (js >= 64) {
+            const uint32_t cutoff = js - 64;
+            steps.erase(steps.begin(), steps.lower_bound(cutoff));
+            for (auto it = superseded_rev.begin(); it != superseded_rev.end(); ) {
+                const uint32_t st = it->first >> 8;
+                if (uint32_t(js - st) > 64u && uint32_t(js - st) < 0x80000000u) it = superseded_rev.erase(it);
+                else ++it;
+            }
+        }
         ds_step++;
         send_steps();
         return 0;
@@ -2540,7 +2571,17 @@ static bool noskipdraw() {
 
 bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     Service& s = svc();
-    if (!g_rt || !s.rb_mode()) {
+    // B: keep snapshots/correction active when rollback can correct, even if local guessing is off.
+    const bool can_correct = s.rb_can_correct();
+    const bool can_guess = s.rb_mode();
+    if (!g_rt || (!can_correct && !can_guess)) {
+        if (g_rt && g_rerun) g_rt->set_skip_draw(false);
+        g_rerun = false;
+        for (RbSlot& r : g_ring) r.used = false;
+        return false;
+    }
+    // If correction is no longer possible and no guesses are open, stop keeping the ring.
+    if (!can_guess && !can_correct) {
         if (g_rt && g_rerun) g_rt->set_skip_draw(false);
         g_rerun = false;
         for (RbSlot& r : g_ring) r.used = false;

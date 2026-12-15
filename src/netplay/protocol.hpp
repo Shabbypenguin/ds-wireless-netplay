@@ -174,9 +174,42 @@ inline bool should_accept_correction(bool rollback_mode, bool has_snapshot_for_s
     return rollback_mode && has_snapshot_for_set;
 }
 
+enum class RevisionAction : uint8_t { IgnoreSame, IgnoreStaleReorder, IgnoreTooOld, Accept };
+struct RevisionDecision {
+    RevisionAction action = RevisionAction::IgnoreSame;
+    bool can_apply_correction = false; // correction mode allows rollback and snapshot exists
+};
+
+// Pure decision for a remote revision (B+C).
+inline RevisionDecision on_remote_revision(bool same_as_current, bool too_old, uint32_t incoming_hash,
+                                           bool has_last_applied_hash, uint32_t last_applied_hash,
+                                           bool correction_mode, bool has_snapshot) {
+    RevisionDecision d;
+    if (same_as_current) { d.action = RevisionAction::IgnoreSame; return d; }
+    if (too_old) { d.action = RevisionAction::IgnoreTooOld; return d; }
+    if (has_last_applied_hash && incoming_hash == last_applied_hash) { d.action = RevisionAction::IgnoreStaleReorder; return d; }
+    d.action = RevisionAction::Accept;
+    d.can_apply_correction = correction_mode && has_snapshot;
+    return d;
+}
+
 // C: reordered UDP guard (no wire change). Accept a revision only when payload differs from the
 // last accepted payload for that set/aid. Residual risk: a true duplicate-different-old revision
 // that equals neither current nor last-accepted cannot be distinguished without a sequence number.
+inline uint32_t payload_hash(const uint8_t* p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+inline bool should_accept_revision_hash(const uint8_t* cur, const uint8_t* incoming, size_t n, uint32_t last_applied_hash, bool has_last_applied) {
+    const uint32_t in_h = payload_hash(incoming, n);
+    if (std::memcmp(cur, incoming, n) == 0) return false;
+    if (has_last_applied && in_h == last_applied_hash) return false;
+    return true;
+}
+
+// Convenience (kept for tests): compare by bytes.
 inline bool should_accept_revision(const uint8_t* cur, const uint8_t* incoming, size_t n, const uint8_t* last_applied, bool has_last_applied) {
     if (std::memcmp(cur, incoming, n) == 0) return false;
     if (has_last_applied && std::memcmp(last_applied, incoming, n) == 0) return false;
