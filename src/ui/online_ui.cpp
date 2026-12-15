@@ -92,12 +92,14 @@ void copy_to(char* dst, size_t n, const std::string& s) {
 std::string relay_label(const Settings::Relay& r) {
     return (r.name.empty() ? r.host : r.name) + "  (" + r.host + ":" + std::to_string(r.port) + ")";
 }
-bool begin_themed_modal(const char* id, const char* title) {
+bool begin_themed_modal(const char* id, const char* title, bool manual_backdrop = false) {
     const float ui = ui_scale();
-    ImGui::SetNextWindowSize(ImVec2(340.f * ui, 0.f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(293.f * ui, 0.f), ImGuiCond_Appearing);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * ui, 14.f * ui));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
-    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(.031f, .039f, .055f, .62f));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
+                          manual_backdrop ? ImVec4(.031f, .039f, .055f, 0.f)
+                                          : ImVec4(.031f, .039f, .055f, .62f));
     if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar |
                                              ImGuiWindowFlags_AlwaysAutoResize |
                                              ImGuiWindowFlags_NoResize)) {
@@ -107,6 +109,16 @@ bool begin_themed_modal(const char* id, const char* title) {
     }
     const ImVec2 p = ImGui::GetWindowPos(), s = ImGui::GetWindowSize();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (manual_backdrop) {
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        dl->PushClipRect(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), false);
+        dl->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
+                          IM_COL32(0x08, 0x0A, 0x0E, 184));
+        dl->AddRectFilled(p, ImVec2(p.x + s.x, p.y + s.y), ImGui::GetColorU32(ImGuiCol_PopupBg));
+        dl->AddRect(p, ImVec2(p.x + s.x, p.y + s.y),
+                    IM_COL32(0xE0, 0xC0, 0x68, 255), 0.f, 0, ui);
+        dl->PopClipRect();
+    }
     const float title_h = 34.f * ui;
     dl->AddRectFilled(p, ImVec2(p.x + s.x, p.y + title_h), IM_COL32(0x1E, 0x25, 0x33, 255));
     draw_gem(dl, ImVec2(p.x + 15.f * ui, p.y + title_h * .5f), 5.f * ui, IM_COL32(0x38, 0xA8, 0x56, 255));
@@ -783,12 +795,12 @@ void OnlineWindow::draw_chat() {
     if (dev_scene_ == "online-in-room" || dev_scene_ == "online-connection-lost") {
         const float input_h = ImGui::GetFrameHeightWithSpacing();
         const float chat_h = std::max(0.f, ImGui::GetContentRegionAvail().y - input_h);
-        ImGui::BeginChild("dev-chat", ImVec2(0, chat_h), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("dev-chat", ImVec2(0, chat_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
         checked_text_disabled("You joined \"Chambers Run\".");
         checked_text_disabled("Vatti joined the room.");
         checked_text_disabled("Maple joined the room.");
         const char* speakers[] = {"Shabby", "Vatti", "Maple"};
-        const char* messages[] = {"Welcome! Everyone on the v0.2.0 build?", "Yep, clean save ready. Heading to Chambers of Insight first.", "Standing on the right warp pad set now!"};
+        const char* messages[] = {"Welcome! Everyone on the v0.2.0 build?", "Clean save ready. Chambers first.", "Right warp pad set now!"};
         const ImVec4 colors[] = {ImVec4(.46f,.85f,.56f,1), ImVec4(.95f,.52f,.49f,1), ImVec4(.55f,.76f,1,1)};
         for (int i = 0; i < 3; ++i) { checked_text_colored(colors[i], "%s:", speakers[i]); ImGui::SameLine(); checked_text_wrapped("%s", messages[i]); }
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.95f,.45f,.45f,1));
@@ -852,11 +864,18 @@ void OnlineWindow::draw_chat() {
 // A player dropped (or this console lost the relay): the game is held; a countdown and "Return to lobby".
 void OnlineWindow::draw_hold() {
     if (dev_scene_ == "online-connection-lost") {
-        const float em = ImGui::GetFontSize();
         const float ui = ui_scale();
         const ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        const ImVec2 centre = open && window_size_.x > 0.f
+            ? ImVec2((vp->WorkPos.x + window_pos_.x) * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f)
+            : ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f);
+        ImGui::SetNextWindowPos(centre, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(302.f * ui, 0.f), ImVec2(302.f * ui, FLT_MAX));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f * ui);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.f * ui, 7.f * ui));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xCF / 255.f, 0x44 / 255.f, 0x3C / 255.f, 1.f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0x12 / 255.f, 0x16 / 255.f, 0x1F / 255.f, 1.f));
+        ImGui::SetNextWindowBgAlpha(1.f);
         ImGui::Begin("##dev-hold", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
         // red gem + heading
         {
@@ -873,7 +892,7 @@ void OnlineWindow::draw_hold() {
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
         ImGui::PopFont();
-        ImGui::PushTextWrapPos(em * 24);
+        ImGui::PushTextWrapPos(0);
         checked_text_unformatted("The game is paused for everyone until this console is back.");
         ImGui::PopTextWrapPos();
         // boxed countdown row
@@ -893,10 +912,25 @@ void OnlineWindow::draw_hold() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
             ImVec2 wsz = ImGui::GetWindowSize();
-            kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y), IM_COL32(0xCF, 0x44, 0x3C, 255));
+            const ImU32 red = IM_COL32(0xCF, 0x44, 0x3C, 255);
+            const float arm = 8.f * ui, line = 1.f * ui;
+            const float inset = 2.f * ui;
+            const ImVec2 tl(wpos.x + inset, wpos.y + inset);
+            const ImVec2 tr(wpos.x + wsz.x - inset, wpos.y + inset);
+            const ImVec2 bl(wpos.x + inset, wpos.y + wsz.y - inset);
+            const ImVec2 br(wpos.x + wsz.x - inset, wpos.y + wsz.y - inset);
+            dl->AddLine(tl, ImVec2(tl.x + arm, tl.y), red, line);
+            dl->AddLine(tl, ImVec2(tl.x, tl.y + arm), red, line);
+            dl->AddLine(tr, ImVec2(tr.x - arm, tr.y), red, line);
+            dl->AddLine(tr, ImVec2(tr.x, tr.y + arm), red, line);
+            dl->AddLine(bl, ImVec2(bl.x + arm, bl.y), red, line);
+            dl->AddLine(bl, ImVec2(bl.x, bl.y - arm), red, line);
+            dl->AddLine(br, ImVec2(br.x - arm, br.y), red, line);
+            dl->AddLine(br, ImVec2(br.x, br.y - arm), red, line);
         }
         ImGui::End();
-        ImGui::PopStyleColor();
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(2);
         return;
     }
 
@@ -970,24 +1004,11 @@ void OnlineWindow::draw_popups() {
         want_leave_ = false;
     }
     const ImVec2 mid(window_pos_.x + window_size_.x * 0.5f, window_pos_.y + window_size_.y * 0.5f);
-    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0x08 / 255.f, 0x0A / 255.f, 0x0E / 255.f, .62f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * ui_scale(), 14.f * ui_scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(340.f * ui_scale(), 0.f));
     const bool dev_modal = dev_scene_ == "online-create-room-dialog" || dev_scene_ == "online-password-dialog" ||
                            dev_scene_ == "online-relay-dialog";
-    if (dev_modal) {
-        const ImGuiViewport* _vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(_vp->Pos, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(_vp->Size, ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.62f);
-        ImGui::Begin("##dev-modal-dim", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus);
-        ImGui::End();
-    }
-    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(mid, dev_modal ? ImGuiCond_Always : ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
-    if (begin_themed_modal("Create room", "Create room")) {
+    if (begin_themed_modal("Create room", "Create room", dev_modal)) {
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Room name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##room-name", room_name_, sizeof room_name_);
@@ -997,6 +1018,10 @@ void OnlineWindow::draw_popups() {
         ImGui::PushTextWrapPos(0);
         checked_text_disabled("Up to 4 players. Same build and matching mods required.");
         ImGui::PopTextWrapPos();
+        const float button_gap = ImGui::GetStyle().ItemSpacing.x;
+        const float buttons_w = ImGui::CalcTextSize("Create").x + ImGui::GetStyle().FramePadding.x * 2.f +
+                                button_gap + ImGui::CalcTextSize("Cancel").x + ImGui::GetStyle().FramePadding.x * 2.f;
+        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - buttons_w);
         ImGui::BeginDisabled(room_name_[0] == 0);
         if (primary_button("Create")) {
             c.join(room_name_, net::player_name(), password_, true);
@@ -1009,16 +1034,14 @@ void OnlineWindow::draw_popups() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
             ImVec2 wsz = ImGui::GetWindowSize();
-            float title_h = ImGui::GetFrameHeight();
-            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
             kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
         }
         end_themed_modal();
     }
     ImGui::PopStyleColor();
-    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(mid, dev_modal ? ImGuiCond_Always : ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
-    if (begin_themed_modal("Room password", "Room password")) {
+    if (begin_themed_modal("Room password", "Room password", dev_modal)) {
         ImGui::PushTextWrapPos(0);
         checked_text_wrapped("\"%s\" is locked.", join_room_.c_str());
         ImGui::PopTextWrapPos();
@@ -1040,16 +1063,14 @@ void OnlineWindow::draw_popups() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
             ImVec2 wsz = ImGui::GetWindowSize();
-            float title_h = ImGui::GetFrameHeight();
-            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
             kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
         }
         end_themed_modal();
     }
     ImGui::PopStyleColor();
-    ImGui::SetNextWindowPos(mid, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(mid, dev_modal ? ImGuiCond_Always : ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0xE0 / 255.f, 0xC0 / 255.f, 0x68 / 255.f, 1.f));
-    if (begin_themed_modal("Relay", "Relay")) {
+    if (begin_themed_modal("Relay", "Relay", dev_modal)) {
         ImGui::AlignTextToFramePadding(); checked_text_unformatted("Name");
         ImGui::SameLine(96.f * ui_scale()); ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##relay-name", "e.g. Shabby's relay", relay_name_, sizeof relay_name_);
@@ -1089,8 +1110,6 @@ void OnlineWindow::draw_popups() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wpos = ImGui::GetWindowPos();
             ImVec2 wsz = ImGui::GetWindowSize();
-            float title_h = ImGui::GetFrameHeight();
-            kq9e::draw_four_colour_rule(dl, ImVec2(wpos.x, wpos.y + title_h), wsz.x, 2.f);
             kq9e::draw_corner_brackets(dl, wpos, ImVec2(wpos.x + wsz.x, wpos.y + wsz.y));
         }
         end_themed_modal();
@@ -1118,8 +1137,6 @@ void OnlineWindow::draw_popups() {
         }
         end_themed_modal();
     }
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
 }
 
