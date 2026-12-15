@@ -138,11 +138,14 @@ Not yet tested: 3–4 players, and joining/leaving at higher delays beyond the o
 - Steps are zero-run encoded (most of the 56 bytes are usually zero).
 - Players must run the same build: the game module's manifest hash is part of HELLO; mismatches are refused with
   a clear message ("P2 has a different version").
-- Group compatibility includes the game region. USA (`KQ9E`) and Europe (`KQ9V`) clients cannot join one
-  another's group; the client reports: "Rooms are per game region (USA/Europe)." Cross-region
-  play is not supported.
-- Mixed-language pairs were tested over the public relay. Desync checks omit the 15 localized text/UI blocks
-  identified for USA and 14 for Europe, plus shared block 8489.
+- Group compatibility includes the game region. USA (`KQ9E`) and Europe (`KQ9V`) clients cannot share a
+  room: the game's own wireless layer filters by a game ID that differs between regions, so
+  cross-region play is impossible for now. The client reports: "Rooms are per game region
+  (USA/Europe)."
+- Mixed-language rooms are allowed. Desync checks ignore the language-text blocks — the 15 localized
+  text/UI blocks identified for USA and 14 for Europe, plus shared block 8489 — and the sprite-attribute
+  (OAM) shadow tail. Verified over the public relay with USA/Europe pairs and an EU four-player
+  en/fr/de/it session (0 differing desync regions).
 - Online mode turns off "pause while menus are open" (one paused player would stall everyone).
 
 ### 4.4 Relay server (separate program)
