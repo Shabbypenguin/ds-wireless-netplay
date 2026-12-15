@@ -544,8 +544,11 @@ void expire() {
         }
     }
     for (const auto& k : gone) remove_seat(k, "timed out");
-    for (auto it = g_sources.begin(); it != g_sources.end();)  // forget quiet addresses
-        it = (t - it->second.last_ms > 120000 && it->second.rooms_made.empty()) ? g_sources.erase(it) : std::next(it);
+    for (auto it = g_sources.begin(); it != g_sources.end();) {  // forget quiet addresses
+        auto& made = it->second.rooms_made;
+        made.erase(std::remove_if(made.begin(), made.end(), [&](uint64_t m) { return t - m > 60000; }), made.end());
+        it = (t - it->second.last_ms > 120000 && made.empty()) ? g_sources.erase(it) : std::next(it);
+    }
 }
 
 // ---- status page ----
@@ -670,8 +673,15 @@ bool open_status() {
 void serve_status() {
     const int c = int(accept(g_http, nullptr, nullptr));
     if (c < 0) return;
+#ifdef _WIN32
+    DWORD tv = 300;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
     timeval tv{0, 300000};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#endif
     char req[1024];
     const auto n = recv(c, req, int(sizeof req - 1), 0);
     std::string path = "/";

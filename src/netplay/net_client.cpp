@@ -319,22 +319,31 @@ void NetClient::on_direct(const Rx& rx, int& from_seat, std::vector<uint8_t>& pa
         }
         return;
     }
+    // Remember the sender address as a candidate, but only promote to direct-for-sending
+    // after a confirmed round trip (P2PAck). Receiving one-way data must not mark the path
+    // usable for sending.
     if (!p.direct || !same_addr(p.addr.data(), p.addr_len, rx.from.data(), rx.from_len)) {
         p.addr = rx.from;
         p.addr_len = rx.from_len;
     }
-    p.direct = true;
-    p.last_heard = rx.at;
     if (type == kP2PAck) {
         const uint32_t nonce = r.u32();
         if (!r.bad) {
             const int rtt = int(uint32_t(rx.at) - nonce);
-            if (rtt >= 0 && rtt < 5000) p.rtt = p.rtt < 0 ? rtt : (p.rtt * 3 + rtt) / 4;
+            if (rtt >= 0 && rtt < 5000) {
+                p.direct = true;  // confirmed round trip
+                p.last_heard = rx.at;
+                p.rtt = p.rtt < 0 ? rtt : (p.rtt * 3 + rtt) / 4;
+            }
         }
     } else if (type == kP2PData) {
+        // Accept data, but do not promote an unconfirmed path to direct-for-sending.
+        if (p.direct) p.last_heard = rx.at;
         from_seat = seat;
         payload.assign(rx.b.begin() + 6, rx.b.end());
         got = true;
+    } else if (type == kP2PProbe) {
+        // Probe received (ack already sent by recv thread); do not promote.
     }
 }
 
@@ -408,6 +417,7 @@ void NetClient::leave() {
     if (state_ == RoomState::Joined || was_joined_) send_raw({kLeave});
     state_ = RoomState::None;
     was_joined_ = false;
+    reconnect_ms_ = 0;
     away_ = {};
     seat_ = -1;
     my_seat_ = -1;
@@ -469,13 +479,17 @@ void NetClient::tick() {
             i++;
         }
     // The relay announces the room every second; silence means it restarted or the route changed: join again.
-    if (state_ == RoomState::Joined && t - last_recv_ms_ > 2500) {
+    const uint64_t last_recv = last_recv_ms_.load();
+    const uint64_t last_join = last_join_ms_;
+    const uint64_t last_send = last_send_ms_;
+    if (state_ == RoomState::Joined && elapsed_ms(t, last_recv) > 2500) {
         state_ = RoomState::Joining;
         was_joined_ = true;
+        reconnect_ms_ = t;
         new_socket();  // a fresh local port: the old route (Wi-Fi change, router mapping) may be gone; the token keeps the seat
     }
-    if (state_ == RoomState::Joining && t - last_join_ms_ > 500) send_join();
-    if (state_ == RoomState::Joined && t - last_send_ms_ > 1000) send_raw({kKeepalive});
+    if (state_ == RoomState::Joining && elapsed_ms(t, last_join) > 500) send_join();
+    if (state_ == RoomState::Joined && elapsed_ms(t, last_send) > 1000) send_raw({kKeepalive});
     if (state_ == RoomState::Joined && !sent_local_) send_local_addr();
     probe_peers();
 }
@@ -530,11 +544,22 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                 my_seat_ = s;
                 state_ = RoomState::Joined;
                 was_joined_ = true;
+                reconnect_ms_ = 0;
                 sent_local_ = false;
             }
+            // Relay restart can produce an incomplete room mask during reconnect. During a
+            // bounded grace period after a silence-triggered reconnect, preserve previously
+            // known seats so they are not treated as immediate departures (reconstruction,
+            // not explicit leave). Local explicit leave clears state via leave().
+            const uint64_t now = now_ms();
+            const bool in_reconnect_grace =
+                was_joined_ && reconnect_ms_ != 0 && elapsed_ms(now, reconnect_ms_) < 10000;
+            uint8_t effective_m = m;
+            if (in_reconnect_grace) effective_m = uint8_t(effective_m | (mask_ & ~(1u << seat_)));
+            else reconnect_ms_ = 0;
             for (int i = 0; i < kMaxSeats; i++)  // a seat that emptied: forget its paths
-                if (!(m & (1u << i))) peers_[size_t(i)] = Peer{};
-            mask_ = m;
+                if (!(effective_m & (1u << i))) peers_[size_t(i)] = Peer{};
+            mask_ = effective_m;
             names_ = names;
             host_seat_ = host;
             pings_ = pings;

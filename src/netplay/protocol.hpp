@@ -145,4 +145,42 @@ struct Reader {
     }
 };
 
+inline uint64_t elapsed_ms(uint64_t now, uint64_t since) { return now >= since ? (now - since) : 0; }
+
+// Direct path is promoted for sending only after a confirmed round trip (ack).
+inline bool direct_path_confirmed(bool ack_ok, int rtt_ms) { return ack_ok && rtt_ms >= 0 && rtt_ms < 5000; }
+
+// During reconnect grace, preserve previously known peers (reconstruction, not explicit leave).
+inline uint8_t reconcile_room_mask(uint8_t announced, uint8_t previous, bool in_reconnect_grace, int self_seat) {
+    if (!in_reconnect_grace) return announced;
+    const uint8_t self = (self_seat >= 0 && self_seat < 16) ? uint8_t(1u << self_seat) : 0u;
+    return uint8_t(announced | (previous & uint8_t(~self)));
+}
+
+// Rollback ring/prediction safety (pure). k = set + delay is the snapshot step needed to correct set.
+inline bool prediction_snapshot_evicted(uint32_t pred_set, int pred_delay, uint32_t next_step, uint32_t ring_size) {
+    const uint32_t k = pred_set + uint32_t(pred_delay);
+    return uint32_t(next_step - k) >= ring_size && uint32_t(next_step - k) < 0x80000000u;
+}
+// Hold before saving next_step would overwrite the snapshot needed by the oldest unresolved prediction.
+inline bool must_hold_for_prediction(uint32_t oldest_pred_set, int oldest_pred_delay, uint32_t next_step, uint32_t ring_size) {
+    const uint32_t k = oldest_pred_set + uint32_t(oldest_pred_delay);
+    // Saving slot for next_step overwrites same slot as k when next_step == k + ring_size.
+    return uint32_t(next_step - k + 1u) >= ring_size && uint32_t(next_step - k) < 0x80000000u;
+}
+
+// B: accept correction even when local prediction is off, if we still have rollback state.
+inline bool should_accept_correction(bool rollback_mode, bool has_snapshot_for_set) {
+    return rollback_mode && has_snapshot_for_set;
+}
+
+// C: reordered UDP guard (no wire change). Accept a revision only when payload differs from the
+// last accepted payload for that set/aid. Residual risk: a true duplicate-different-old revision
+// that equals neither current nor last-accepted cannot be distinguished without a sequence number.
+inline bool should_accept_revision(const uint8_t* cur, const uint8_t* incoming, size_t n, const uint8_t* last_applied, bool has_last_applied) {
+    if (std::memcmp(cur, incoming, n) == 0) return false;
+    if (has_last_applied && std::memcmp(last_applied, incoming, n) == 0) return false;
+    return true;
+}
+
 }  // namespace fsr::net

@@ -131,10 +131,14 @@ struct StateHash {
 // Diagnostic: FSR_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
 static uint32_t hash_every() {
     static const uint32_t v = [] {
+#if FSR_DEV_NET_SWITCHES
         const char* e = std::getenv("FSR_NET_HASH_EVERY");
         if (!e) return kHashEvery;
         const long n = std::strtol(e, nullptr, 10);
         return n > 0 ? uint32_t(n) : kHashEvery;
+#else
+        return kHashEvery;
+#endif
     }();
     return v;
 }
@@ -396,7 +400,11 @@ public:
     }
 
     void rb_debug(uint32_t js, uint16_t missing) const {
+#if FSR_DEV_NET_SWITCHES
         if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && ds_step % 30 == 0) {
+#else
+        if (false) {
+#endif
                     auto mine = steps.find(ds_step);
                     const int me = parent ? 0 : my_aid;
                     std::string why = "step " + std::to_string(ds_step) + " js " + std::to_string(js) + " missing " +
@@ -1162,14 +1170,18 @@ public:
             std::array<uint8_t, kPayloadSize> pl{};
             r.bytes(pl.data(), kPayloadSize);
             if (r.bad) return;
+#if FSR_DEV_NET_SWITCHES
             if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg) {
+#else
+            if (false) {
+#endif
                 auto pit = preds.find(st);
                 if (pit != preds.end() && (pit->second.mask & (1u << aid)))
                     log("payload aid %u set %u for an open guess: %s%s\n", aid, st,
-                        ds_running && int32_t(st - ds_step) < -64 ? "too old, " : "",
+                        ds_running && (uint32_t(ds_step - st) > 64u && uint32_t(ds_step - st) < 0x80000000u) ? "too old, " : "",
                         (steps.count(st) && (steps[st].present & (1u << aid))) ? "already present" : "new");
             }
-            if (ds_running && int32_t(st - ds_step) < -64) continue;  // long used
+            if (ds_running && (uint32_t(ds_step - st) > 64u && uint32_t(ds_step - st) < 0x80000000u)) continue;  // long used
             StepData& sd = steps[st];
             if ((sd.present & (1u << aid)) && sd.p[aid] != pl && aid != my_aid_now()) {
                 // A player's payload revised after its rollback (see ds_step_call). Used already: roll back to it.
@@ -1182,7 +1194,7 @@ public:
                 const int used_delay = sd.delay ? sd.delay
                                      : (pit != preds.end() && pit->second.delay) ? pit->second.delay
                                      : ds_delay;
-                if (int32_t(st + uint32_t(used_delay)) < int32_t(ds_step)) {
+                if (uint32_t(ds_step - st) > uint32_t(used_delay)) {
                     if (rb_mode() && st < rb_target) {
                         rb_target = st;
                         rb_target_delay = used_delay;
@@ -1352,8 +1364,12 @@ public:
     // ---- rollback: is this PC fast enough? ----
     static double slow_scale() {  // testing: FSR_RB_SLOW=0.01 makes the limits 100 times smaller
         static const double v = [] {
+#if FSR_DEV_NET_SWITCHES
             const char* e = std::getenv("FSR_RB_SLOW");
             return e ? std::max(0.0001, std::atof(e)) : 1.0;
+#else
+            return 1.0;
+#endif
         }();
         return v;
     }
@@ -1494,6 +1510,27 @@ public:
     bool evaluate_hold() {
         const uint16_t m = missing_now();
         if (!m) {
+            // A: never step past a snapshot needed by the oldest unresolved prediction.
+            if (rb_mode() && !preds.empty()) {
+                const auto& oldest = *preds.begin();
+                const uint32_t k = oldest.first + uint32_t(oldest.second.delay ? oldest.second.delay : ds_delay);
+                const uint32_t next = ds_step;
+                if (uint32_t(next - k) < 0x80000000u && uint32_t(next - k + 1u) >= 16u) {
+                    if (net.silent_ms() > 30000) {
+                        log_always("net: prediction for step %u would outlive rollback ring; ending session\n", oldest.first);
+                        give_up(0, true);
+                        rb_target = UINT32_MAX;
+                        preds.clear();
+                        return false;
+                    }
+                    hold_kind = HoldKind::Lag;
+                    hold_who = "rollback sync";
+                    if (!hold_since) hold_since = now_ms();
+                    hold_left = 30 - int(elapsed_ms(now_ms(), (uint64_t)net.silent_ms() ? 0 : 0) / 1000);
+                    hold_left = std::max(0, 30 - int(net.silent_ms() / 1000));
+                    return true;
+                }
+            }
             clear_hold();
             return false;
         }
@@ -1824,8 +1861,12 @@ public:
     // memory is the same on every console (the game state the desync check hashes).
     void dump_blocks(NtrCpu* c, uint32_t step) {
         static FILE* f = [] {
+#if FSR_DEV_NET_SWITCHES
             const char* t = std::getenv("FSR_NET_BLOCKS");  // a prefix: one file per process
             return t ? std::fopen((std::string(t) + "_" + std::to_string(getpid()) + ".bin").c_str(), "wb") : nullptr;
+#else
+            return (FILE*)nullptr;
+#endif
         }();
         if (!f) return;
         std::fwrite(&step, 4, 1, f);
@@ -1876,11 +1917,13 @@ public:
         while (!pending_hashes.empty()) {
             auto it = pending_hashes.begin();
             const uint32_t x = it->first;
-            if (int32_t(ds_step - x) > 300) {  // never settled (guessing all along): give up on this one
+            if (uint32_t(ds_step - x) > 300u && uint32_t(ds_step - x) < 0x80000000u) {  // never settled (guessing all along): give up on this one
+#if FSR_DEV_NET_SWITCHES
                 if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
                     log("hash for step %u never settled: oldest guess set %d (mask %x), %zu open, rb_target %d\n", x,
                         preds.empty() ? -1 : int(preds.begin()->first), preds.empty() ? 0 : preds.begin()->second.mask,
                         preds.size(), int(rb_target));
+#endif
                 pending_hashes.erase(it);
                 continue;
             }
@@ -1930,9 +1973,11 @@ public:
                 ds_step, rd32(g_addresses->netplay.rbdbg_frame), permhash,
                 unsigned(rd8(g_addresses->netplay.rbdbg_input_base + 75u)), unsigned(rd8(g_addresses->netplay.rbdbg_input_base)));
         }
+#if FSR_DEV_NET_SWITCHES
         if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
                 preds.empty() ? -1 : int(preds.begin()->first));
+#endif
         // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
 #if FSR_DEV_NET_SWITCHES
         static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
@@ -2017,7 +2062,7 @@ public:
             if (strikes >= 3 && !desync_warned) {
                 desync_warned = true;
                 event = "The game has gone out of sync with " + seat_name(seat) +
-                        " (what each of you sees may differ). Please send every log-*.txt in the program folder from both players to the developer.";
+                        " (what each of you sees may differ). Please send every logs/log-*.txt beside the program from both players to the developer.";
                 log_always("DESYNC with %s at step %u (this_seat=%d, %d of %d regions differ:%s, masked %d bytes differ, ds_delay=%d, rollback=%s)\n", seat_name(seat).c_str(), it->first, net.seat(),
                              diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
             }
@@ -2152,8 +2197,10 @@ public:
                     if (missing & (1u << a)) sd.p[size_t(a)] = g.p[size_t(a)];
                 preds[js] = g;
                 rb_guessed++;
+#if FSR_DEV_NET_SWITCHES
                 if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && js % 100 >= 60 && js % 100 < 70)
                     log("guess set %u missing %x (have %x need %x) at step %u\n", js, missing, have, need, ds_step);
+#endif
                 write_set(c, set, need, sd);
                 ds_step++;
                 send_steps();
@@ -2197,8 +2244,12 @@ public:
         }
         write_set(c, set, need, sd);
         static FILE* trace = [] {
+#if FSR_DEV_NET_SWITCHES
             const char* t = std::getenv("FSR_NET_SETS");
             return t ? std::fopen(t, "w") : nullptr;
+#else
+            return (FILE*)nullptr;
+#endif
         }();
         if (trace) {
             std::fprintf(trace, "%u %04x %04x", js, ds_aids, need);
@@ -2416,7 +2467,13 @@ static uint64_t now_us() {
 }
 
 // Diagnostic (FSR_NET_RBDBG=1): is the rollback save/load round trip lossless?
-static bool rbdbg_on() { static const bool on = std::getenv("FSR_NET_RBDBG") != nullptr; return on; }
+static bool rbdbg_on() {
+#if FSR_DEV_NET_SWITCHES
+    static const bool on = std::getenv("FSR_NET_RBDBG") != nullptr; return on;
+#else
+    return false;
+#endif
+}
 
 static std::array<uint32_t, kHashRegions> rbdbg_hash_now(NtrCpu* c) {
     if (!c || !rbdbg_on()) return {};
@@ -2473,7 +2530,13 @@ static void apply_input(const RbInput& in) {
 }
 
 // Diagnostic (FSR_NET_NODRAW_SKIP=1): draw replayed frames too.
-static bool noskipdraw() { static const bool on = std::getenv("FSR_NET_NODRAW_SKIP") != nullptr; return on; }
+static bool noskipdraw() {
+#if FSR_DEV_NET_SWITCHES
+    static const bool on = std::getenv("FSR_NET_NODRAW_SKIP") != nullptr; return on;
+#else
+    return false;
+#endif
+}
 
 bool rollback_point(const RbInput& live, uint64_t& host_frame) {
     Service& s = svc();
@@ -2552,7 +2615,11 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
 }
 
 bool holding() {
+#if FSR_DEV_NET_SWITCHES
     static const bool off = std::getenv("FSR_NET_NOHOLD") != nullptr;  // testing: the old in-step wait only
+#else
+    static const bool off = false;
+#endif
     return !off && svc().evaluate_hold();
 }
 HoldInfo hold_info() {

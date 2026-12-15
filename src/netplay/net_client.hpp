@@ -15,6 +15,8 @@
 
 namespace fsr::net {
 
+
+
 struct RoomInfo {
     std::string name, host;
     int players = 0;
@@ -138,6 +140,7 @@ private:
     uint64_t rooms_ms_ = 0;
     uint64_t last_send_ms_ = 0, last_join_ms_ = 0;
     std::atomic<uint64_t> last_recv_ms_{0};
+    uint64_t reconnect_ms_ = 0;
     std::array<int, kMaxSeats> pings_{-1, -1, -1, -1};
     std::array<int, kMaxSeats> away_{};
     uint64_t token_ = 0;
