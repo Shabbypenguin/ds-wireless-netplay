@@ -17,7 +17,8 @@ struct OnlineChatLine { std::string text; int kind; };
 struct OnlineRelay { std::string name; std::string host; uint16_t port; };
 struct OnlineSnapshot {
     std::vector<OnlineRelay> relays; int relay_index; std::string relay_name; std::string relay_addr;
-    bool relay_ok; bool relay_failed; std::string relay_error; int relay_ping_ms;
+    bool relay_ok; bool relay_failed; bool relay_heard = false; uint64_t relay_silent_ms = 0;
+    std::string relay_error; int relay_ping_ms;
     std::vector<OnlineRoom> rooms; std::string notice;
     bool in_room; std::string room_name; std::vector<OnlineSeat> seats; std::vector<OnlineChatLine> chat;
     bool is_host; bool group_started; int delay_frames; bool rollback_on;
@@ -72,6 +73,9 @@ private:
     std::string attempted_relay_;
     bool relay_open_failed_ = false;
     uint64_t last_list_ms_ = 0, opened_ms_ = 0;
+    std::string tracked_relay_;
+    uint64_t relay_open_ms_ = 0, relay_rooms_ms_at_open_ = 0, room_request_count_ = 0;
+    mutable uint64_t last_logged_rooms_ms_ = 0;
     // popups
     bool want_create_ = false, want_password_ = false, want_relay_ = false, want_leave_ = false;
     int editing_relay_ = -1;  // -1: adding

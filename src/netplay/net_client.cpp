@@ -353,9 +353,15 @@ void NetClient::close() {
     for (auto& d : delayed_) send_now(d.second);
     delayed_.clear();
     stop_rx();
+    {
+        // Join the receiver before draining so packets from the old relay cannot be queued afterward.
+        std::lock_guard<std::mutex> l(rx_m_);
+        rx_q_.clear();
+    }
     close_socket(sock_);
     sock_ = -1;
     rooms_.clear();
+    rooms_ms_ = 0;
 }
 
 void NetClient::send_raw(const std::vector<uint8_t>& b) {

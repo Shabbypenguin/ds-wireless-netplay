@@ -9,6 +9,7 @@
 #include <fstream>
 #include <vector>
 
+#include <SDL3/SDL.h>
 #include "imgui.h"
 #include "netplay/wm_net.hpp"
 #include "netplay/protocol.hpp"
@@ -296,11 +297,29 @@ void OnlineWindow::use_relay(int index) {
         settings_.relay_index = index;
         save_();
     }
-    if (c.is_open() && c.relay() == r.host + ":" + std::to_string(r.port)) return;
-    attempted_relay_ = r.host + ":" + std::to_string(r.port);
+    const std::string key = r.host + ":" + std::to_string(r.port);
+    if (c.is_open() && c.relay() == key) {
+        if (tracked_relay_ != key) {
+            tracked_relay_ = key;
+            relay_open_ms_ = net::now_ms();
+            relay_rooms_ms_at_open_ = c.rooms_time_ms();
+            last_logged_rooms_ms_ = relay_rooms_ms_at_open_;
+            SDL_Log("net: relay selected -> %s %s (existing socket)", r.name.c_str(), key.c_str());
+        }
+        return;
+    }
+    if (!c.is_open() && relay_open_failed_ && attempted_relay_ == key) return;
+    attempted_relay_ = key;
     relay_open_failed_ = false;
-    if (!c.open(r.host, r.port)) notify_("Relay: " + c.error());
+    const bool opened = c.open(r.host, r.port);
+    tracked_relay_ = key;
+    relay_open_ms_ = net::now_ms();
+    relay_rooms_ms_at_open_ = c.rooms_time_ms();
+    last_logged_rooms_ms_ = relay_rooms_ms_at_open_;
+    if (!opened) notify_("Relay: " + c.error());
     relay_open_failed_ = !c.is_open();
+    SDL_Log("net: relay -> %s %s:%u %s%s", r.name.c_str(), r.host.c_str(), unsigned(r.port),
+            opened ? "socket opened" : "open failed", opened ? "" : (": " + c.error()).c_str());
     clear_selected_room();
     last_list_ms_ = 0;
 }
@@ -318,8 +337,15 @@ OnlineSnapshot OnlineWindow::snapshot() const {
     const NetClient& c = net::client();
     out.relay_ok = c.is_open();
     out.relay_failed = relay_open_failed_;
+    const uint64_t rooms_ms = c.rooms_time_ms();
+    out.relay_heard = rooms_ms > relay_rooms_ms_at_open_ && rooms_ms >= relay_open_ms_;
+    out.relay_silent_ms = c.silent_ms();
     out.relay_error = c.error();
     out.relay_ping_ms = -1;
+    if (out.relay_heard && rooms_ms != last_logged_rooms_ms_) {
+        SDL_Log("net: rooms reply %zu rooms from %s", c.rooms().size(), tracked_relay_.c_str());
+        last_logged_rooms_ms_ = rooms_ms;
+    }
     out.rooms.reserve(c.rooms().size());
     for (const auto& r : c.rooms())
         out.rooms.push_back({r.name, r.host, r.players, 4, r.locked, r.status == net::kRoomPlaying});
@@ -396,7 +422,20 @@ void OnlineWindow::create_room(const std::string& name, const std::string& passw
 }
 void OnlineWindow::leave_room() { net::client().leave(); }
 void OnlineWindow::send_chat(const std::string& text) { if (net::client().joined() && !text.empty()) net::send_chat(text); }
-void OnlineWindow::refresh_rooms() { if (net::client().is_open()) { net::client().request_rooms(); last_list_ms_ = net::now_ms(); } }
+void OnlineWindow::refresh_rooms() {
+    if (settings_.relays.empty()) return;
+    if (!net::client().is_open() && relay_open_failed_) {
+        attempted_relay_.clear();
+        relay_open_failed_ = false;
+    }
+    use_relay(settings_.relay_index);
+    NetClient& c = net::client();
+    if (!c.is_open()) return;
+    c.request_rooms();
+    last_list_ms_ = net::now_ms();
+    SDL_Log("net: rooms request (%llu) relay=%s",
+            static_cast<unsigned long long>(++room_request_count_), tracked_relay_.c_str());
+}
 void OnlineWindow::tick_browser() {
     if (settings_.relays.empty()) return;
     use_relay(settings_.relay_index);
@@ -734,10 +773,7 @@ void OnlineWindow::draw_browser() {
         return;
     }
     const uint64_t t = net::now_ms();
-    if (c.is_open() && t - last_list_ms_ > 3000) {
-        c.request_rooms();
-        last_list_ms_ = t;
-    }
+    if (c.is_open() && t - last_list_ms_ > 3000) refresh_rooms();
     if (c.room_state() == NetClient::RoomState::Joining) {
         checked_text("Joining \"%s\"...", c.room().c_str());
         if (ImGui::Button("Cancel")) c.leave();
