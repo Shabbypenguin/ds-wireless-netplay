@@ -304,7 +304,7 @@ void OnlineWindow::use_relay(int index) {
             relay_open_ms_ = net::now_ms();
             relay_rooms_ms_at_open_ = c.rooms_time_ms();
             last_logged_rooms_ms_ = relay_rooms_ms_at_open_;
-            SDL_Log("net: relay selected -> %s %s (existing socket)", r.name.c_str(), key.c_str());
+            net::log_always("relay selected -> %s %s (existing socket)\n", r.name.c_str(), key.c_str());
         }
         return;
     }
@@ -318,8 +318,8 @@ void OnlineWindow::use_relay(int index) {
     last_logged_rooms_ms_ = relay_rooms_ms_at_open_;
     if (!opened) notify_("Relay: " + c.error());
     relay_open_failed_ = !c.is_open();
-    SDL_Log("net: relay -> %s %s:%u %s%s", r.name.c_str(), r.host.c_str(), unsigned(r.port),
-            opened ? "socket opened" : "open failed", opened ? "" : (": " + c.error()).c_str());
+    net::log_always("relay -> %s %s:%u %s%s\n", r.name.c_str(), r.host.c_str(), unsigned(r.port),
+                    opened ? "socket opened" : "open failed", opened ? "" : (": " + c.error()).c_str());
     clear_selected_room();
     last_list_ms_ = 0;
 }
@@ -343,7 +343,7 @@ OnlineSnapshot OnlineWindow::snapshot() const {
     out.relay_error = c.error();
     out.relay_ping_ms = -1;
     if (out.relay_heard && rooms_ms != last_logged_rooms_ms_) {
-        SDL_Log("net: rooms reply %zu rooms from %s", c.rooms().size(), tracked_relay_.c_str());
+        net::log_always("rooms reply %zu rooms from %s\n", c.rooms().size(), tracked_relay_.c_str());
         last_logged_rooms_ms_ = rooms_ms;
     }
     out.rooms.reserve(c.rooms().size());
@@ -433,8 +433,9 @@ void OnlineWindow::refresh_rooms() {
     if (!c.is_open()) return;
     c.request_rooms();
     last_list_ms_ = net::now_ms();
-    SDL_Log("net: rooms request (%llu) relay=%s",
-            static_cast<unsigned long long>(++room_request_count_), tracked_relay_.c_str());
+    if (net::net_log_enabled())
+        net::log_always("rooms request (%llu) relay=%s\n",
+                        static_cast<unsigned long long>(++room_request_count_), tracked_relay_.c_str());
 }
 void OnlineWindow::tick_browser() {
     if (settings_.relays.empty()) return;
@@ -466,6 +467,7 @@ void OnlineWindow::menu_items() {
 }
 
 void OnlineWindow::tick() {
+    if (open) net::ui_tick();
     if (!name_loaded_) {
         name_loaded_ = true;
         net::set_player_name(settings_.player_name);
@@ -550,6 +552,7 @@ void OnlineWindow::draw() {
         if (const char* scene = std::getenv("KQ9E_UI_SCENE")) dev_scene(scene);
     }
     if (!open) return;
+    net::ui_tick();
     const char* shot_path = std::getenv("KQ9E_UI_SHOT");
     const bool check_text = shot_path && std::getenv("KQ9E_UI_SCENE") &&
                             std::strncmp(std::getenv("KQ9E_UI_SCENE"), "online-", 7) == 0;

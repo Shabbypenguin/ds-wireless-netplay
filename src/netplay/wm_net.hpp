@@ -19,6 +19,9 @@ void set_player_name(const std::string& name);
 
 // In a room: the game's wireless goes through the relay instead of the emulated wireless hardware.
 bool online();
+// Drain relay room/control replies while UI is open and game frames are paused.
+// Active groups are pumped only by their game-frame hook.
+void ui_tick();
 // The game's own (offline) wireless is on: joining a room has to wait until the game leaves its multiplayer menus.
 bool offline_wireless_active();
 // A game group is running online (from the host's "Create a group" or a join, until it ends).

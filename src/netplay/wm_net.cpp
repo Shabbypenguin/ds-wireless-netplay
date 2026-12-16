@@ -1355,10 +1355,12 @@ public:
         }
     }
 
-    void pump(NtrCpu* c) {
+    void pump(NtrCpu* c, size_t packet_limit = 4096) {
         int seat;
         std::vector<uint8_t> msg;
-        while (net.poll(seat, msg)) {
+        size_t processed = 0;
+        while (processed < packet_limit && net.poll(seat, msg)) {
+            ++processed;
             if (msg.empty()) continue;
             Reader r(msg.data() + 1, msg.size() - 1);
             if (msg[0] == kChat) {
@@ -2458,6 +2460,10 @@ void log_always(const char* fmt, ...) {
 const std::string& player_name() { return svc().name; }
 void set_player_name(const std::string& name) { svc().name = name.empty() ? "Player" : name.substr(0, kNameLen); }
 bool online() { return svc().net.joined() || svc().net.reconnecting(); }
+void ui_tick() {
+    Service& s = svc();
+    if (!s.wm_online) s.pump(nullptr);
+}
 bool offline_wireless_active() { return svc().wm_offline; }
 bool group_active() {
     Service& s = svc();
