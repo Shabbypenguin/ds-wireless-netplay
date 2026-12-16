@@ -1,8 +1,8 @@
 #include "net_client.hpp"
 #include "wm_net.hpp"
 
-#ifndef FSR_DEV_NET_SWITCHES
-#define FSR_DEV_NET_SWITCHES 1
+#ifndef KQ9E_DEV_NET_SWITCHES
+#define KQ9E_DEV_NET_SWITCHES 1
 #endif
 
 #include <algorithm>
@@ -34,7 +34,7 @@ using socket_t = SOCKET;
 using socket_t = int;
 #endif
 
-namespace fsr::net {
+namespace kq9e::net {
 
 uint64_t now_ms() {
     using namespace std::chrono;
@@ -77,14 +77,14 @@ bool NetClient::open(const std::string& host, uint16_t port) {
     relay_ = host + ":" + ps;
     last_recv_ms_ = now_ms();
     open_ms_ = now_ms();
-#if FSR_DEV_NET_SWITCHES
-    if (const char* l = std::getenv("FSR_NET_LAG_MS")) {
+#if KQ9E_DEV_NET_SWITCHES
+    if (const char* l = std::getenv("KQ9E_NET_LAG_MS")) {
         lag_ms_ = std::atoi(l);
         if (const char* comma = std::strchr(l, ',')) jitter_ms_ = std::atoi(comma + 1);
     }
-    no_direct_ = std::getenv("FSR_NET_NO_DIRECT") != nullptr;
-    if (std::getenv("FSR_NET_DIRECT")) allow_direct_ = true;  // testing (the app sets it from its settings)
-    if (const char* b = std::getenv("FSR_NET_BLACKOUT")) {
+    no_direct_ = std::getenv("KQ9E_NET_NO_DIRECT") != nullptr;
+    if (std::getenv("KQ9E_NET_DIRECT")) allow_direct_ = true;  // testing (the app sets it from its settings)
+    if (const char* b = std::getenv("KQ9E_NET_BLACKOUT")) {
         blackout_from_ = open_ms_ + uint64_t(std::atof(b) * 1000);
         if (const char* comma = std::strchr(b, ',')) blackout_to_ = blackout_from_ + uint64_t(std::atof(comma + 1) * 1000);
     }
@@ -577,7 +577,7 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
                      : why == kTooMany       ? "Too many rooms or players from your connection."
                                              : "The relay runs a different version of Four Swords Recomp.";
             if (state_ == RoomState::Joining || (why == kKicked && state_ == RoomState::Joined)) {
-                fsr::net::log_always("refused by relay (%u): %s\n", why, error_.c_str());
+                kq9e::net::log_always("refused by relay (%u): %s\n", why, error_.c_str());
                 state_ = RoomState::Refused;
                 was_joined_ = false;
                 mask_ = 0;
@@ -594,10 +594,10 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
             }
             if (r.bad || !joined()) continue;
             room_key_ = key;
-            if (static const bool dbg = fsr::net::net_log_enabled(); dbg)  // testing: who learns whose address
+            if (static const bool dbg = kq9e::net::net_log_enabled(); dbg)  // testing: who learns whose address
                 for (int i = 0; i < kMaxSeats; i++)
                     if (i != seat_ && pub[size_t(i)].valid() && !(peers_[size_t(i)].pub == pub[size_t(i)]))
-                        fsr::net::log_always("the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
+                        kq9e::net::log_always("the relay sent seat %d's address%s\n", i, direct_off() ? " (direct is off!)" : "");
             if (direct_off()) continue;  // not wanted: addresses are not kept (the relay sends none then anyway)
             for (int i = 0; i < kMaxSeats; i++) {
                 Peer& p = peers_[size_t(i)];
@@ -644,4 +644,4 @@ bool NetClient::poll(int& from_seat, std::vector<uint8_t>& payload) {
     }
 }
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

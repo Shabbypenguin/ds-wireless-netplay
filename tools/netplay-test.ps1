@@ -23,7 +23,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $headless = Join-Path $root "build\release\kq9e\kq9e-headless.exe"
-$relayExe = Join-Path $root "build\release\kq9e\fsr-relay.exe"
+$relayExe = Join-Path $root "build\release\kq9e\kq9e-relay.exe"
 
 $framesSupplied = $PSBoundParameters.ContainsKey('Frames')
 
@@ -201,11 +201,11 @@ try {
             4 { $LangP4 }
             default { 0 }
         }
-        if ($language -gt 0) { $psi.EnvironmentVariables["FSR_LANGUAGE"] = "$language" }
+        if ($language -gt 0) { $psi.EnvironmentVariables["KQ9E_LANGUAGE"] = "$language" }
         $psi.EnvironmentVariables["KQ9E_NET"] = "$Relay/$Room/P$i"
         $psi.EnvironmentVariables["KQ9E_NET_PASS"] = $Password
-        $psi.EnvironmentVariables["FSR_NET_LOG"] = "1"
-        if ($Rollback) { $psi.EnvironmentVariables["FSR_NET_ROLLBACK"] = "1" }
+        $psi.EnvironmentVariables["KQ9E_NET_LOG"] = "1"
+        if ($Rollback) { $psi.EnvironmentVariables["KQ9E_NET_ROLLBACK"] = "1" }
         if ($Fps -gt 0) { $psi.EnvironmentVariables["KQ9E_HEADLESS_FPS"] = "$Fps" }
 
         $p = New-Object System.Diagnostics.Process

@@ -40,8 +40,8 @@ for ($i = 1; $i -le $Players; $i++) {
 
     $env:KQ9E_NET = "$Relay/$Room/P$i"
     $env:KQ9E_NET_PASS = $Password
-    $env:FSR_NET_LOG = "1"
-    $env:FSR_NET_ROLLBACK = "1"
+    $env:KQ9E_NET_LOG = "1"
+    $env:KQ9E_NET_ROLLBACK = "1"
     if ($Fps -gt 0) { $env:KQ9E_HEADLESS_FPS = "$Fps" } else { Remove-Item Env:KQ9E_HEADLESS_FPS -ErrorAction SilentlyContinue }
 
     $argList = @("--rom", $Rom, "--module", $Module, "--frames", $Frames, "--save", $saves_i, "--input-file", $inp_i, "--shot-every", "0")

@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace fsr::net {
+namespace kq9e::net {
 
 constexpr uint16_t kProtocol = 5;
 constexpr int kMaxSeats = 4;
@@ -78,7 +78,7 @@ enum RoomStatus : uint8_t { kRoomLobby = 0, kRoomPlaying = 1 };
 inline uint32_t password_hash(const std::string& room, const std::string& password) {
     if (password.empty()) return 0;
     uint32_t h = 2166136261u;
-    for (char ch : "fsr:" + room + ":" + password) h = (h ^ uint8_t(ch)) * 16777619u;
+    for (char ch : "kq9e:" + room + ":" + password) h = (h ^ uint8_t(ch)) * 16777619u;
     return h ? h : 1;
 }
 
@@ -216,4 +216,4 @@ inline bool should_accept_revision(const uint8_t* cur, const uint8_t* incoming, 
     return true;
 }
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

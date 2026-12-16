@@ -39,10 +39,10 @@ by construction. The `.bat` captures stderr but filters out chat lines
 
 ## Notes
 
-- Netplay diagnostics are **on by default** - `FSR_NET_LOG` needs no setting. They
+- Netplay diagnostics are **on by default** - `KQ9E_NET_LOG` needs no setting. They
   are written to stderr and into the game's own `logs/log-<pid>.txt` beside the program
   (one file per running instance, truncated at start, each capped at 2 MiB; `logs/`
-  keeps the last 10). Set `FSR_NET_LOG=0` (also
+  keeps the last 10). Set `KQ9E_NET_LOG=0` (also
   `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines;
   reportable events (desync, relay refusals, mod mismatch, admitted delay,
   DataSharing start) are always logged regardless.

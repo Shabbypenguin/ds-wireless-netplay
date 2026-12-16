@@ -2,38 +2,38 @@
 
 Quick reference for the desync and write-trace diagnostics in `kq9e/netplay/wm_net.cpp` and `runtime/src/runtime.cpp`.
 
-All `net:` diagnostics are **on by default**: they are written to `stderr` and into the game's `logs/log-<pid>.txt` (in the `logs/` folder beside the program, which keeps the last 10 `log-<pid>.txt` files, each capped at 2 MiB, plus `ntr-fatal.log`, truncated at start when oversized; credential-style values and absolute paths in both logs are redacted). Set `FSR_NET_LOG=0` (also `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines; reportable events (desync, relay refusals, mod mismatch, admitted delay, DataSharing start) are always logged regardless. `wrtrace` logs directly to `stderr` whenever enabled.
+All `net:` diagnostics are **on by default**: they are written to `stderr` and into the game's `logs/log-<pid>.txt` (in the `logs/` folder beside the program, which keeps the last 10 `log-<pid>.txt` files, each capped at 2 MiB, plus `ntr-fatal.log`, truncated at start when oversized; credential-style values and absolute paths in both logs are redacted). Set `KQ9E_NET_LOG=0` (also `false`, `off` or `no`, case-insensitive) to disable the chatty per-frame lines; reportable events (desync, relay refusals, mod mismatch, admitted delay, DataSharing start) are always logged regardless. `wrtrace` logs directly to `stderr` whenever enabled.
 
 ---
 
 ## 1. Enabling each diagnostic
 
-### `FSR_NET_HASH_EVERY=<N>`
+### `KQ9E_NET_HASH_EVERY=<N>`
 - **Where:** `kq9e/netplay/wm_net.cpp` (`hash_every()`)
 - **Default:** `60` steps (`kHashEvery`).
-- **Usage:** Set `FSR_NET_HASH_EVERY=1` to hash and compare all 64 memory regions (`kDesyncBlocks`) at **every** `ds_step` instead of every 60 steps (net diagnostics are on by default; `FSR_NET_LOG=0` silences the chatty ones).
-- **Related:** `FSR_RB_DEBUG=1` adds `desync hash at step <S> (preds <N>, first <M>)` and `hash for step <S> never settled` lines.
+- **Usage:** Set `KQ9E_NET_HASH_EVERY=1` to hash and compare all 64 memory regions (`kDesyncBlocks`) at **every** `ds_step` instead of every 60 steps (net diagnostics are on by default; `KQ9E_NET_LOG=0` silences the chatty ones).
+- **Related:** `KQ9E_RB_DEBUG=1` adds `desync hash at step <S> (preds <N>, first <M>)` and `hash for step <S> never settled` lines.
 
-### `FSR_NET_RBDBG=1`
+### `KQ9E_NET_RBDBG=1`
 - **Where:** `kq9e/netplay/wm_net.cpp` (`rbdbg_on()`)
-- **Usage:** Set `FSR_NET_RBDBG=1` to dump memory blocks, per-seat inputs, RNG/entity snapshots, and rollback round-trip checks (net diagnostics are on by default; `FSR_NET_LOG=0` silences the chatty ones):
+- **Usage:** Set `KQ9E_NET_RBDBG=1` to dump memory blocks, per-seat inputs, RNG/entity snapshots, and rollback round-trip checks (net diagnostics are on by default; `KQ9E_NET_LOG=0` silences the chatty ones):
   - Dumps up to `kRbdbgMaxBlocks = 64` 256-byte blocks per desync event for every differing region.
   - Logs `swaplog` and `rnglog` at each `desync_check` step.
   - Logs `rbdbg rt` on every rollback `load_state` to verify the savestate round-trip is lossless.
 
-### `FSR_NET_WRTRACE=<spec>` and filters
+### `KQ9E_NET_WRTRACE=<spec>` and filters
 - **Where:** `runtime/src/runtime.cpp` (`init_wrtrace()`, `maybe_wrtrace()`)
 - **Usage:** Unmaps the 4 KiB (`0x1000`) fast-write page(s) in `write_pages_` so writes go through `ntr_write{8,16,32}_slow` and print `wrtrace` lines.
   - `<spec>` accepts a hex address, a hex range `start-end`, or a comma-separated list of addresses/ranges (capped at `kWrtraceMaxPages = 32` 4 KiB pages):
-    - `FSR_NET_WRTRACE=0212e230`
-    - `FSR_NET_WRTRACE=0212e200-0212e2ff`
-    - `FSR_NET_WRTRACE=0212e230,021349c8-02134a08`
+    - `KQ9E_NET_WRTRACE=0212e230`
+    - `KQ9E_NET_WRTRACE=0212e200-0212e2ff`
+    - `KQ9E_NET_WRTRACE=0212e230,021349c8-02134a08`
 - **Frame window:**
-  - `FSR_NET_WRTRACE_FROM=<frame>`: suppress `wrtrace` output while `g_wrtrace_frame < N` (decimal).
-  - `FSR_NET_WRTRACE_TO=<frame>`: suppress `wrtrace` output once `g_wrtrace_frame > N` (decimal).
+  - `KQ9E_NET_WRTRACE_FROM=<frame>`: suppress `wrtrace` output while `g_wrtrace_frame < N` (decimal).
+  - `KQ9E_NET_WRTRACE_TO=<frame>`: suppress `wrtrace` output once `g_wrtrace_frame > N` (decimal).
 - **Noise reduction:**
-  - `FSR_NET_WRTRACE_EXACT=1`: only log writes whose `[addr, addr + sz - 1]` overlaps the exact `<spec>` addresses/ranges (instead of every write on the watched 4 KiB page).
-  - `FSR_NET_WRTRACE_CHANGES=1`: only log writes where the new value differs from the existing bytes in `read_pages_` before the write.
+  - `KQ9E_NET_WRTRACE_EXACT=1`: only log writes whose `[addr, addr + sz - 1]` overlaps the exact `<spec>` addresses/ranges (instead of every write on the watched 4 KiB page).
+  - `KQ9E_NET_WRTRACE_CHANGES=1`: only log writes where the new value differs from the existing bytes in `read_pages_` before the write.
 - **Function names (`fn=`):** Recompiled code does not maintain `r[15]`, so `fn=` is `00000000` unless the game module is built with `-DKQ9E_TRACE_ENTRY=ON` (which enables `NTR_ENTER` into the 64-entry ring buffer `g_entries`).
 
 ---
@@ -79,17 +79,17 @@ All `net:` diagnostics are **on by default**: they are written to `stderr` and i
 - `frame` (`RuntimeImpl::frames_`, printed in `wrtrace frame=<F>` and `net: frame <F>`) is **local to each instance**. Staggered launches (`StaggerSeconds`), lobby wait times, network stalls, and rollback rewinds cause P1 and P2 to reach the same simulation point at different `frame` numbers.
 - `ds_step` (printed as `step <S>` in `net:` lines) is the **shared deterministic timeline** across all consoles.
 - Always compare `desync check`, `rbdbg*`, `swaplog`, and `rnglog` by `ds_step`.
-- Because `FSR_NET_WRTRACE_FROM` and `FSR_NET_WRTRACE_TO` gate on local `frame`, use each console's `net: frame <F>: ... step <S>` heartbeat lines to find the local `frame` window corresponding to your target `ds_step` (with a +/-200 frame margin).
+- Because `KQ9E_NET_WRTRACE_FROM` and `KQ9E_NET_WRTRACE_TO` gate on local `frame`, use each console's `net: frame <F>: ... step <S>` heartbeat lines to find the local `frame` window corresponding to your target `ds_step` (with a +/-200 frame margin).
 
 ---
 
 ## 4. Log-size warnings
 
-- **`FSR_NET_WRTRACE` without `_FROM`/`_EXACT` produces 156 MB+ logs:** Unmapping a 4 KiB page traps *every* write on that page from frame 0 onward. On hot RAM pages (e.g., `0x0212E000`), this logs thousands of lines per frame, blows up stderr logs to 156 MB+, and slows execution.
-  - Always combine `FSR_NET_WRTRACE` with `FSR_NET_WRTRACE_FROM=<frame>` (and `_TO=<frame>` when known).
-  - Add `FSR_NET_WRTRACE_EXACT=1` once you have a specific address or narrow range.
-  - Add `FSR_NET_WRTRACE_CHANGES=1` to skip redundant writes that write the same value already in RAM.
-- **`FSR_NET_HASH_EVERY=1` + `FSR_NET_RBDBG=1`:** Once a desync starts, every subsequent step logs up to 64 `rbdbgblk` lines plus `rbdbgin` lines. Keep test runs short (e.g., `Frames` just past the first divergence) when both are enabled.
+- **`KQ9E_NET_WRTRACE` without `_FROM`/`_EXACT` produces 156 MB+ logs:** Unmapping a 4 KiB page traps *every* write on that page from frame 0 onward. On hot RAM pages (e.g., `0x0212E000`), this logs thousands of lines per frame, blows up stderr logs to 156 MB+, and slows execution.
+  - Always combine `KQ9E_NET_WRTRACE` with `KQ9E_NET_WRTRACE_FROM=<frame>` (and `_TO=<frame>` when known).
+  - Add `KQ9E_NET_WRTRACE_EXACT=1` once you have a specific address or narrow range.
+  - Add `KQ9E_NET_WRTRACE_CHANGES=1` to skip redundant writes that write the same value already in RAM.
+- **`KQ9E_NET_HASH_EVERY=1` + `KQ9E_NET_RBDBG=1`:** Once a desync starts, every subsequent step logs up to 64 `rbdbgblk` lines plus `rbdbgin` lines. Keep test runs short (e.g., `Frames` just past the first divergence) when both are enabled.
 
 ---
 

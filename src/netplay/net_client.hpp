@@ -13,7 +13,7 @@
 
 #include "protocol.hpp"
 
-namespace fsr::net {
+namespace kq9e::net {
 
 
 
@@ -115,7 +115,7 @@ private:
     std::array<Peer, kMaxSeats> peers_;
     std::atomic<uint32_t> room_key_{0};
     std::atomic<int> my_seat_{-1};
-    bool no_direct_ = false;  // testing: FSR_NET_NO_DIRECT=1 (as behind a router that blocks it)
+    bool no_direct_ = false;  // testing: KQ9E_NET_NO_DIRECT=1 (as behind a router that blocks it)
     std::atomic<bool> allow_direct_{false};  // the player's choice (default off: addresses are not shared)
     bool direct_off() const { return no_direct_ || !allow_direct_; }
     bool sent_local_ = false;
@@ -146,15 +146,15 @@ private:
     uint64_t token_ = 0;
     bool was_joined_ = false;
     std::string error_;
-    // Testing: FSR_NET_LAG_MS=a[,j] delays every outgoing packet by a ms (+ up to j ms of jitter).
+    // Testing: KQ9E_NET_LAG_MS=a[,j] delays every outgoing packet by a ms (+ up to j ms of jitter).
     int lag_ms_ = 0, jitter_ms_ = 0;
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> delayed_;
     uint32_t rng_ = 12345;
-    // Testing: FSR_NET_BLACKOUT=start_s,length_s drops all traffic for a while (a lost connection).
+    // Testing: KQ9E_NET_BLACKOUT=start_s,length_s drops all traffic for a while (a lost connection).
     uint64_t open_ms_ = 0, blackout_from_ = 0, blackout_to_ = 0;
     bool blacked_out() const;
 };
 
 uint64_t now_ms();
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

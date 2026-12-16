@@ -1,8 +1,8 @@
-// fsr-relay: the Four Swords Recomp relay. Players join a room by name; the relay passes each player's packets to the
+// kq9e-relay: the Four Swords Recomp relay. Players join a room by name; the relay passes each player's packets to the
 // others in the room, and tells the players of a room where the others are so they can also talk directly (the relay
 // stays the fallback). It never runs the game and stores nothing. One UDP port, plus an optional status page.
 //
-//   fsr-relay [--port N]                 UDP port (default 27400)
+//   kq9e-relay [--port N]                 UDP port (default 27400)
 //             [--status ADDR:PORT]       status page over HTTP, e.g. 127.0.0.1:27401 (off by default)
 //             [--bans FILE]              addresses to refuse, one per line (a.b.c.d, a.b.c.d/n, IPv6, IPv6/n; # comments);
 //                                        re-read when it changes
@@ -44,7 +44,7 @@ using socklen_t = int;
 
 #include "protocol.hpp"
 
-using namespace fsr::net;
+using namespace kq9e::net;
 
 namespace {
 
@@ -615,7 +615,7 @@ std::string status_html() {
     for (const auto& [name, rm] : g_rooms) players += __builtin_popcount(rm.mask());
     std::string o =
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"5\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>fsr-relay</title><style>"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>kq9e-relay</title><style>"
         "body{font:14px system-ui,sans-serif;margin:2em;background:#111;color:#ddd}table{border-collapse:collapse;"
         "margin:.5em 0 1.5em}td,th{padding:.25em .8em;border-bottom:1px solid #333;text-align:left}"
         "th{color:#999;font-weight:normal}h2{font-size:1.05em;margin:1em 0 .2em}.d{color:#888}</style></head><body>";
@@ -666,7 +666,7 @@ bool open_status() {
         g_http = -1;
         return false;
     }
-    std::printf("fsr-relay: status page on http://%s/\n", g_status_addr.c_str());
+    std::printf("kq9e-relay: status page on http://%s/\n", g_status_addr.c_str());
     return true;
 }
 
@@ -717,7 +717,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new-rooms" && more) g_max_new_rooms = std::atoi(argv[++i]);
         else if (a == "--max-pps" && more) g_max_pps = std::atof(argv[++i]);
         else {
-            std::printf("usage: fsr-relay [--port N] [--status ADDR:PORT] [--bans FILE] [--max-rooms N]\n"
+            std::printf("usage: kq9e-relay [--port N] [--status ADDR:PORT] [--bans FILE] [--max-rooms N]\n"
                         "                 [--max-seats-per-ip N] [--max-new-rooms N] [--max-pps N]\n");
             return a == "--help" || a == "-h" ? 0 : 2;
         }
@@ -748,9 +748,9 @@ int main(int argc, char** argv) {
         a.sin_addr.s_addr = htonl(INADDR_ANY);
         if (bind(g_sock, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return std::perror("bind"), 1;
     }
-    if (!open_status()) std::printf("fsr-relay: cannot open the status page on %s\n", g_status_addr.c_str());
+    if (!open_status()) std::printf("kq9e-relay: cannot open the status page on %s\n", g_status_addr.c_str());
     load_bans();
-    std::printf("fsr-relay: listening on UDP %d\n", g_port);
+    std::printf("kq9e-relay: listening on UDP %d\n", g_port);
     std::fflush(stdout);
     uint8_t buf[kMaxPacket + 64];
     uint64_t last_expire = 0, last_bans = 0;

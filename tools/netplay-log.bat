@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set FSR_NET_LOG=1
+set KQ9E_NET_LOG=1
 set OUTFILE=netlog-%COMPUTERNAME%.txt
 if exist "%OUTFILE%" del "%OUTFILE%"
 echo.

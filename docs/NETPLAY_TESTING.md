@@ -16,7 +16,7 @@ gameplay, through a relay, and reports pass or fail. It exists because netplay b
 
 ## What it needs
 
-- A built tree: `build\release\kq9e\kq9e-headless.exe` and `fsr-relay.exe`.
+- A built tree: `build\release\kq9e\kq9e-headless.exe` and `kq9e-relay.exe`.
 - Your own ROM and a 16 KB save (both are game data and are never committed).
 - A relay: either a local one (`-LocalRelay`) or a reachable host.
 

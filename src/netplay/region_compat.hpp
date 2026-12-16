@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace fsr::net {
+namespace kq9e::net {
 
 constexpr uint64_t kModHashPayloadMask = 0x3FFFFFFFFFFFFFFFULL;
 
@@ -17,4 +17,4 @@ inline bool different_game_region(uint64_t a, uint64_t b) {
     return ar && br && ar != br;
 }
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

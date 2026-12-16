@@ -16,7 +16,6 @@
 
 namespace kq9e {
 
-namespace net = fsr::net;
 using net::NetClient;
 
 namespace {
@@ -29,7 +28,7 @@ ImVec2 g_online_content_min, g_online_content_max;
 ImVec2 g_online_window_size;
 
 void log_modal_item_width(const char* label) {
-    if (!std::getenv("FSR_UI_SCENE")) return;
+    if (!std::getenv("KQ9E_UI_SCENE")) return;
     const ImVec2 sz = ImGui::GetItemRectSize();
     std::fprintf(stderr, "ui-modal-item: %s w=%.1f h=%.1f\n", label, sz.x, sz.y);
 }
@@ -174,7 +173,7 @@ int draw_seat_table(const std::vector<SeatRow>& rows, bool local_is_host) {
         if (row.away > 0) {
             checked_text_colored(ImVec4(1, .6f, .4f, 1), "away");
         } else if (row.ping >= 0) {
-            if (std::getenv("FSR_UI_SCENE")) {
+            if (std::getenv("KQ9E_UI_SCENE")) {
                 static bool logged_ping_font = false;
                 if (!logged_ping_font) {
                     logged_ping_font = true;
@@ -409,12 +408,12 @@ void OnlineWindow::draw_overlay() {
 
 void OnlineWindow::draw() {
     if (dev_scene_.empty()) {
-        if (const char* scene = std::getenv("FSR_UI_SCENE")) dev_scene(scene);
+        if (const char* scene = std::getenv("KQ9E_UI_SCENE")) dev_scene(scene);
     }
     if (!open) return;
-    const char* shot_path = std::getenv("FSR_UI_SHOT");
-    const bool check_text = shot_path && std::getenv("FSR_UI_SCENE") &&
-                            std::strncmp(std::getenv("FSR_UI_SCENE"), "online-", 7) == 0;
+    const char* shot_path = std::getenv("KQ9E_UI_SHOT");
+    const bool check_text = shot_path && std::getenv("KQ9E_UI_SCENE") &&
+                            std::strncmp(std::getenv("KQ9E_UI_SCENE"), "online-", 7) == 0;
     if (check_text) {
         g_text_item_count = 0;
         g_text_outside_count = 0;
@@ -498,7 +497,7 @@ void OnlineWindow::draw() {
     if (check_text) {
         g_check_text_bounds = false;
         std::ofstream log(std::string(shot_path) + ".layout.txt");
-        log << "scene=" << std::getenv("FSR_UI_SCENE") << " text_items=" << g_text_item_count
+        log << "scene=" << std::getenv("KQ9E_UI_SCENE") << " text_items=" << g_text_item_count
             << " text_outside_content=" << g_text_outside_count << "\n";
         for (const auto& r : g_text_bounds) {
             if (r.min.x < r.content_min.x || r.min.y < r.content_min.y ||
@@ -705,7 +704,7 @@ void OnlineWindow::draw_browser() {
             checked_text("%d/4", r.players);
             ImGui::TableNextColumn();
             checked_text_colored(r.locked ? ImVec4(.89f,.76f,.39f,1) : ImVec4(.49f,.82f,.57f,1),
-                               "%s%s", r.locked ? "Locked" : "Open", r.status == fsr::net::kRoomPlaying ? ", playing" : "");
+                               "%s%s", r.locked ? "Locked" : "Open", r.status == kq9e::net::kRoomPlaying ? ", playing" : "");
         }
         ImGui::EndTable();
     }

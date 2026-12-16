@@ -10,7 +10,7 @@
 #include "net_client.hpp"
 #include "ntr/recomp.h"
 
-namespace fsr::net {
+namespace kq9e::net {
 
 // The relay connection, shared by the UI (rooms) and the game (groups).
 NetClient& client();
@@ -51,9 +51,9 @@ void net_note_outer_hold_us(uint64_t us);
 void set_net_log_sink(std::function<void(const std::string&)> sink);
 void clear_net_log_sink();
 
-// Netplay diagnostic logging. `log_always` emits even when FSR_NET_LOG is off (refusals, desyncs,
+// Netplay diagnostic logging. `log_always` emits even when KQ9E_NET_LOG is off (refusals, desyncs,
 // state establishment) to stderr and the installed sink; `net_log_enabled()` is the single parse of
-// FSR_NET_LOG shared by every call site.
+// KQ9E_NET_LOG shared by every call site.
 void log_always(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 bool net_log_enabled();
 
@@ -72,11 +72,11 @@ bool any_mod_mismatch();
 // recorded input itself). It saves the machine, or loads an earlier state when a guess was wrong: then it returns,
 // true, from the save_state() of that earlier frame (host_frame is set back to it) and frames run again, without
 // video, audio or pacing, until rollback_rerunning() is false.
-}  // namespace fsr::net
+}  // namespace kq9e::net
 namespace ntr {
 class Runtime;
 }
-namespace fsr::net {
+namespace kq9e::net {
 struct RbInput {
     uint32_t held = 0, pressed = 0;
     int tx = -1, ty = -1;  // touch, -1 = none
@@ -113,4 +113,4 @@ bool on_ds_step(NtrCpu* c);        // WM_StepDataSharing
 bool on_ds_end(NtrCpu* c);         // WM_EndDataSharing
 void on_frame(NtrCpu* c);          // once per emulated frame
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

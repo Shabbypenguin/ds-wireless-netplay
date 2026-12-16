@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace fsr::net {
+namespace kq9e::net {
 
 struct BlockRun {
     uint16_t first, count;
@@ -53,4 +53,4 @@ inline uint32_t desync_blocks_checksum(const std::vector<uint16_t>& blocks) {
     return hash;
 }
 
-}  // namespace fsr::net
+}  // namespace kq9e::net

@@ -275,8 +275,8 @@ Built (`kq9e/netplay/`):
 - DataSharing (Start/Step/End) is the lockstep: sets carry aidBitmap = the session's (0xF) and receivedBitmap =
   who was in the group at that step, laid out as WM_GetSharedDataAddress expects. A missing set is waited for (up
   to a second per call) instead of skipped: the game ends a session after about a second of steps without data.
-- `net_client.cpp`: UDP to the relay, rooms, rejoin after 8 s of silence. Test-only `FSR_NET_LAG_MS=a,j`.
-- `relay_main.cpp` (`fsr-relay`): rooms of up to 4 seats, forwards packets, IPv6 dual-stack or IPv4.
+- `net_client.cpp`: UDP to the relay, rooms, rejoin after 8 s of silence. Test-only `KQ9E_NET_LAG_MS=a,j`.
+- `relay_main.cpp` (`kq9e-relay`): rooms of up to 4 seats, forwards packets, IPv6 dual-stack or IPv4.
 - Enabled for testing with `KQ9E_NET=host:port/room/name` and `KQ9E_NET_DELAY=N`.
 
 Tests (headless copies on one Linux machine, scripted buttons, emulated wireless link off):

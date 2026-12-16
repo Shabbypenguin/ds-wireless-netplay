@@ -11,8 +11,8 @@
 // every console sends its payload for step k, and Step returns the full set for step k - N on every console.
 #include "wm_net.hpp"
 
-#ifndef FSR_DEV_NET_SWITCHES
-#define FSR_DEV_NET_SWITCHES 1
+#ifndef KQ9E_DEV_NET_SWITCHES
+#define KQ9E_DEV_NET_SWITCHES 1
 #endif
 
 #include <algorithm>
@@ -45,7 +45,7 @@
 #include "../kq9e_hooks.hpp"
 #include "desync_blocks.hpp"
 
-namespace fsr::net {
+namespace kq9e::net {
 
 namespace {
 
@@ -55,7 +55,7 @@ uint64_t tagged_mod_hash(uint64_t hash) {
     return (uint64_t(g_game_region_tag) << 62) | (hash & kModHashPayloadMask);
 }
 std::string region_pair(uint64_t a, uint64_t b) {
-    if (fsr::net::different_game_region(a, b)) return "Rooms are per game region (USA/Europe).";
+    if (kq9e::net::different_game_region(a, b)) return "Rooms are per game region (USA/Europe).";
     return {};
 }
 
@@ -90,7 +90,7 @@ constexpr uint32_t kBssTemplate[] = {
 // The desync check hashes sampled 256-byte main-RAM blocks every second into kHashRegions groups; consoles compare.
 constexpr int kHashRegions = 64;
 constexpr uint32_t kHashEvery = 60;  // steps
-constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (FSR_NET_RBDBG=1): cap on blocks dumped per desync event
+constexpr int kRbdbgMaxBlocks = 64;  // Diagnostic (KQ9E_NET_RBDBG=1): cap on blocks dumped per desync event
 std::vector<uint16_t> g_desync_blocks = build_desync_blocks(false);
 
 // Masked bytes in [begin, end) are skipped by the per-region hash and retained for masked-byte diagnostics.
@@ -128,11 +128,11 @@ struct StateHash {
     std::vector<uint8_t> masked;
 };
 
-// Diagnostic: FSR_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
+// Diagnostic: KQ9E_NET_HASH_EVERY=1 hashes every step so the first divergence can be located.
 static uint32_t hash_every() {
     static const uint32_t v = [] {
-#if FSR_DEV_NET_SWITCHES
-        const char* e = std::getenv("FSR_NET_HASH_EVERY");
+#if KQ9E_DEV_NET_SWITCHES
+        const char* e = std::getenv("KQ9E_NET_HASH_EVERY");
         if (!e) return kHashEvery;
         const long n = std::strtol(e, nullptr, 10);
         return n > 0 ? uint32_t(n) : kHashEvery;
@@ -200,7 +200,7 @@ void log_stderr(const char* fmt, ...) {
     va_end(ap);
 }
 
-// log_always is defined at fsr::net scope (see below) so net_client can call it.
+// log_always is defined at kq9e::net scope (see below) so net_client can call it.
 
 // A callback for the ARM9: the words to write into the callback buffer (index, value) and status block changes.
 struct Callback {
@@ -246,7 +246,7 @@ struct RemoteParent {
 static uint64_t step_wait_us = 0;
 static uint64_t outer_hold_us = 0;
 
-// Diagnostic (FSR_NET_RBDBG=1): NtrCpu to dump blocks from for the desync check (set in desync_check).
+// Diagnostic (KQ9E_NET_RBDBG=1): NtrCpu to dump blocks from for the desync check (set in desync_check).
 static NtrCpu* rbdbg_cpu = nullptr;
 
 class Service {
@@ -408,8 +408,8 @@ public:
     }
 
     void rb_debug(uint32_t js, uint16_t missing) const {
-#if FSR_DEV_NET_SWITCHES
-        if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && ds_step % 30 == 0) {
+#if KQ9E_DEV_NET_SWITCHES
+        if (static const bool dbg = std::getenv("KQ9E_RB_DEBUG") != nullptr; dbg && ds_step % 30 == 0) {
 #else
         if (false) {
 #endif
@@ -537,7 +537,7 @@ public:
     int scan_timer = -1;
     uint64_t scan_start_ms = 0;
     bool scan_retry_logged = false;
-    uint32_t scan_wait_ms = 3000;  // FSR_NET_SCAN_WAIT_MS (default 3000)
+    uint32_t scan_wait_ms = 3000;  // KQ9E_NET_SCAN_WAIT_MS (default 3000)
     bool connecting = false, connected = false;
     std::array<uint8_t, 6> target{};
     uint32_t target_session = 0;
@@ -553,12 +553,12 @@ public:
     int menu_delay = 4;        // RTT-derived delay negotiated at admission and frozen for the session
     // Rollback input-delay policy. 0 = today's behaviour (RTT-derived delay), 1 = latch 2 whenever
     // the group runs rollback, 2 = benchmark the savestate cost at admission and latch 2 only if the
-    // machine can clearly keep up. Overridable with FSR_RB_DELAY for testing; the two builds ship
+    // machine can clearly keep up. Overridable with KQ9E_RB_DELAY for testing; the two builds ship
     // with 1 and 2 as their compiled default.
     static constexpr int kDefaultRbDelayPolicy = 2;
     static int rb_delay_policy() {
         static const int p = [] {
-            const char* e = std::getenv("FSR_RB_DELAY");
+            const char* e = std::getenv("KQ9E_RB_DELAY");
             if (!e || !e[0]) return kDefaultRbDelayPolicy;
             const int v = std::atoi(e);
             return (v >= 0 && v <= 2) ? v : kDefaultRbDelayPolicy;
@@ -579,7 +579,7 @@ public:
     // ---------------------------------------------------------------------------------------------------------
     std::mt19937 rng{std::random_device{}()};
 
-    Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; log_always("rollback delay policy: %s (FSR_RB_DELAY overrides)\n",
+    Service() { mac = {0x00, 0x09, 0xBF, uint8_t(rng()), uint8_t(rng()), uint8_t(rng())}; log_always("rollback delay policy: %s (KQ9E_RB_DELAY overrides)\n",
                rb_delay_policy() == 1 ? "lowdelay" : rb_delay_policy() == 2 ? "measured" : "auto"); }
 
     // The delay to latch for a group that is about to start DataSharing. `want_rollback` is the
@@ -1178,8 +1178,8 @@ public:
             std::array<uint8_t, kPayloadSize> pl{};
             r.bytes(pl.data(), kPayloadSize);
             if (r.bad) return;
-#if FSR_DEV_NET_SWITCHES
-            if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg) {
+#if KQ9E_DEV_NET_SWITCHES
+            if (static const bool dbg = std::getenv("KQ9E_RB_DEBUG") != nullptr; dbg) {
 #else
             if (false) {
 #endif
@@ -1385,10 +1385,10 @@ public:
     }
 
     // ---- rollback: is this PC fast enough? ----
-    static double slow_scale() {  // testing: FSR_RB_SLOW=0.01 makes the limits 100 times smaller
+    static double slow_scale() {  // testing: KQ9E_RB_SLOW=0.01 makes the limits 100 times smaller
         static const double v = [] {
-#if FSR_DEV_NET_SWITCHES
-            const char* e = std::getenv("FSR_RB_SLOW");
+#if KQ9E_DEV_NET_SWITCHES
+            const char* e = std::getenv("KQ9E_RB_SLOW");
             return e ? std::max(0.0001, std::atof(e)) : 1.0;
 #else
             return 1.0;
@@ -1880,12 +1880,12 @@ public:
         net.send(w.b);
     }
 
-    // Research (FSR_NET_BLOCKS=file): hashes of every 256-byte block of main RAM at every 60th step, to find which
+    // Research (KQ9E_NET_BLOCKS=file): hashes of every 256-byte block of main RAM at every 60th step, to find which
     // memory is the same on every console (the game state the desync check hashes).
     void dump_blocks(NtrCpu* c, uint32_t step) {
         static FILE* f = [] {
-#if FSR_DEV_NET_SWITCHES
-            const char* t = std::getenv("FSR_NET_BLOCKS");  // a prefix: one file per process
+#if KQ9E_DEV_NET_SWITCHES
+            const char* t = std::getenv("KQ9E_NET_BLOCKS");  // a prefix: one file per process
             return t ? std::fopen((std::string(t) + "_" + std::to_string(getpid()) + ".bin").c_str(), "wb") : nullptr;
 #else
             return (FILE*)nullptr;
@@ -1941,8 +1941,8 @@ public:
             auto it = pending_hashes.begin();
             const uint32_t x = it->first;
             if (uint32_t(ds_step - x) > 300u && uint32_t(ds_step - x) < 0x80000000u) {  // never settled (guessing all along): give up on this one
-#if FSR_DEV_NET_SWITCHES
-                if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
+#if KQ9E_DEV_NET_SWITCHES
+                if (static const bool dbg = std::getenv("KQ9E_RB_DEBUG") != nullptr; dbg)
                     log("hash for step %u never settled: oldest guess set %d (mask %x), %zu open, rb_target %d\n", x,
                         preds.empty() ? -1 : int(preds.begin()->first), preds.empty() ? 0 : preds.begin()->second.mask,
                         preds.size(), int(rb_target));
@@ -1996,14 +1996,14 @@ public:
                 ds_step, rd32(g_addresses->netplay.rbdbg_frame), permhash,
                 unsigned(rd8(g_addresses->netplay.rbdbg_input_base + 75u)), unsigned(rd8(g_addresses->netplay.rbdbg_input_base)));
         }
-#if FSR_DEV_NET_SWITCHES
-        if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg)
+#if KQ9E_DEV_NET_SWITCHES
+        if (static const bool dbg = std::getenv("KQ9E_RB_DEBUG") != nullptr; dbg)
             log("desync hash at step %u (preds %zu, first %d)\n", ds_step, preds.size(),
                 preds.empty() ? -1 : int(preds.begin()->first));
 #endif
-        // Testing: FSR_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
-#if FSR_DEV_NET_SWITCHES
-        static const long fake = std::getenv("FSR_NET_FAKE_DESYNC") ? std::atol(std::getenv("FSR_NET_FAKE_DESYNC")) : -1;
+        // Testing: KQ9E_NET_FAKE_DESYNC=step pretends this console's state differs from then on.
+#if KQ9E_DEV_NET_SWITCHES
+        static const long fake = std::getenv("KQ9E_NET_FAKE_DESYNC") ? std::atol(std::getenv("KQ9E_NET_FAKE_DESYNC")) : -1;
 #else
         static const long fake = -1;
 #endif
@@ -2089,7 +2089,7 @@ public:
                 log_always("DESYNC with %s at step %u (this_seat=%d, %d of %d regions differ:%s, masked %d bytes differ, ds_delay=%d, rollback=%s)\n", seat_name(seat).c_str(), it->first, net.seat(),
                              diff, kHashRegions, which.c_str(), masked_diff, ds_delay, rollback_active() ? "on" : "off");
             }
-            // Diagnostic (FSR_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
+            // Diagnostic (KQ9E_NET_RBDBG=1): dump the blocks of every differing region, same mapping as state_hashes.
             if (diff) {
                 if (rbdbg_on()) {
                     const uint32_t step = it->first;
@@ -2117,7 +2117,7 @@ public:
                         dumped++;
                     }
                     if (truncated) log("rbdbgblk step %u truncated %d\n", step, undumped);
-                    // Diagnostic (FSR_NET_RBDBG=1): dump all present seat payloads for the differing step.
+                    // Diagnostic (KQ9E_NET_RBDBG=1): dump all present seat payloads for the differing step.
                     auto sit = steps.find(step);
                     if (sit == steps.end()) {
                         log("rbdbgin step %u missing\n", step);
@@ -2183,9 +2183,9 @@ public:
             for (int i = 0; i < kPayloadSize; i++) mine.p[aid][size_t(i)] = uint8_t(ntr_rd8(c, send + uint32_t(i)));
             mine.present |= uint16_t(1u << aid);
             note_real_payload(aid, mine.p[aid]);
-#if FSR_DEV_NET_SWITCHES
-            // Research (FSR_NET_PAYLOADS=file): this console's payload every step, for rollback's prediction.
-            static FILE* pf = std::getenv("FSR_NET_PAYLOADS") ? std::fopen(std::getenv("FSR_NET_PAYLOADS"), "w") : nullptr;
+#if KQ9E_DEV_NET_SWITCHES
+            // Research (KQ9E_NET_PAYLOADS=file): this console's payload every step, for rollback's prediction.
+            static FILE* pf = std::getenv("KQ9E_NET_PAYLOADS") ? std::fopen(std::getenv("KQ9E_NET_PAYLOADS"), "w") : nullptr;
             if (pf) {
                 std::fprintf(pf, "%u ", ds_step);
                 for (int i = 0; i < kPayloadSize; i++) std::fprintf(pf, "%02x", mine.p[aid][size_t(i)]);
@@ -2220,8 +2220,8 @@ public:
                     if (missing & (1u << a)) sd.p[size_t(a)] = g.p[size_t(a)];
                 preds[js] = g;
                 rb_guessed++;
-#if FSR_DEV_NET_SWITCHES
-                if (static const bool dbg = std::getenv("FSR_RB_DEBUG") != nullptr; dbg && js % 100 >= 60 && js % 100 < 70)
+#if KQ9E_DEV_NET_SWITCHES
+                if (static const bool dbg = std::getenv("KQ9E_RB_DEBUG") != nullptr; dbg && js % 100 >= 60 && js % 100 < 70)
                     log("guess set %u missing %x (have %x need %x) at step %u\n", js, missing, have, need, ds_step);
 #endif
                 write_set(c, set, need, sd);
@@ -2267,8 +2267,8 @@ public:
         }
         write_set(c, set, need, sd);
         static FILE* trace = [] {
-#if FSR_DEV_NET_SWITCHES
-            const char* t = std::getenv("FSR_NET_SETS");
+#if KQ9E_DEV_NET_SWITCHES
+            const char* t = std::getenv("KQ9E_NET_SETS");
             return t ? std::fopen(t, "w") : nullptr;
 #else
             return (FILE*)nullptr;
@@ -2431,7 +2431,7 @@ NetClient& client() { return svc().net; }
 void set_net_log_sink(std::function<void(const std::string&)> sink) { g_net_log_sink = std::move(sink); }
 void clear_net_log_sink() { g_net_log_sink = nullptr; }
 bool net_log_enabled() {
-    const char* v = std::getenv("FSR_NET_LOG");
+    const char* v = std::getenv("KQ9E_NET_LOG");
     if (!v) return true;
     std::string s(v);
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -2497,10 +2497,10 @@ static uint64_t now_us() {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// Diagnostic (FSR_NET_RBDBG=1): is the rollback save/load round trip lossless?
+// Diagnostic (KQ9E_NET_RBDBG=1): is the rollback save/load round trip lossless?
 static bool rbdbg_on() {
-#if FSR_DEV_NET_SWITCHES
-    static const bool on = std::getenv("FSR_NET_RBDBG") != nullptr; return on;
+#if KQ9E_DEV_NET_SWITCHES
+    static const bool on = std::getenv("KQ9E_NET_RBDBG") != nullptr; return on;
 #else
     return false;
 #endif
@@ -2560,10 +2560,10 @@ static void apply_input(const RbInput& in) {
     else g_rt->release_touch();
 }
 
-// Diagnostic (FSR_NET_NODRAW_SKIP=1): draw replayed frames too.
+// Diagnostic (KQ9E_NET_NODRAW_SKIP=1): draw replayed frames too.
 static bool noskipdraw() {
-#if FSR_DEV_NET_SWITCHES
-    static const bool on = std::getenv("FSR_NET_NODRAW_SKIP") != nullptr; return on;
+#if KQ9E_DEV_NET_SWITCHES
+    static const bool on = std::getenv("KQ9E_NET_NODRAW_SKIP") != nullptr; return on;
 #else
     return false;
 #endif
@@ -2656,8 +2656,8 @@ bool rollback_point(const RbInput& live, uint64_t& host_frame) {
 }
 
 bool holding() {
-#if FSR_DEV_NET_SWITCHES
-    static const bool off = std::getenv("FSR_NET_NOHOLD") != nullptr;  // testing: the old in-step wait only
+#if KQ9E_DEV_NET_SWITCHES
+    static const bool off = std::getenv("KQ9E_NET_NOHOLD") != nullptr;  // testing: the old in-step wait only
 #else
     static const bool off = false;
 #endif
@@ -2728,8 +2728,8 @@ bool any_mod_mismatch() {
     return false;
 }
 
-#ifndef FSR_DEV_NET_SWITCHES
-#define FSR_DEV_NET_SWITCHES 1
+#ifndef KQ9E_DEV_NET_SWITCHES
+#define KQ9E_DEV_NET_SWITCHES 1
 #endif
 
 void init_from_env() {
@@ -2737,15 +2737,15 @@ void init_from_env() {
     if (done) return;
     done = true;
     ntr::nitro::set_frame_hook(&on_frame);
-#if FSR_DEV_NET_SWITCHES
+#if KQ9E_DEV_NET_SWITCHES
     // [MODS] Optional env override for automated mod-hash netplay testing.
-    if (const char* mh = std::getenv("FSR_NET_MOD_HASH"); mh && mh[0]) {
+    if (const char* mh = std::getenv("KQ9E_NET_MOD_HASH"); mh && mh[0]) {
         const uint64_t h = std::strtoull(mh, nullptr, 16);
         set_mod_info(h, h ? ("env [" + std::string(mh) + "]") : "vanilla");
     }
     const char* e = std::getenv("KQ9E_NET");
     if (const char* d = std::getenv("KQ9E_NET_DELAY")) svc().fixed_delay = std::atoi(d);
-    if (const char* w = std::getenv("FSR_NET_SCAN_WAIT_MS")) {
+    if (const char* w = std::getenv("KQ9E_NET_SCAN_WAIT_MS")) {
         const int v = std::atoi(w);
         if (v > 0) svc().scan_wait_ms = uint32_t(v);
     }
@@ -2843,4 +2843,4 @@ bool on_ds_end(NtrCpu* c) {
 
 void on_frame(NtrCpu* c) { svc().frame_tick(c); }
 
-}  // namespace fsr::net
+}  // namespace kq9e::net
