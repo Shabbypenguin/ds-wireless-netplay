@@ -388,6 +388,13 @@ void OnlineWindow::create_room(const std::string& name, const std::string& passw
 void OnlineWindow::leave_room() { net::client().leave(); }
 void OnlineWindow::send_chat(const std::string& text) { if (net::client().joined() && !text.empty()) net::send_chat(text); }
 void OnlineWindow::refresh_rooms() { if (net::client().is_open()) { net::client().request_rooms(); last_list_ms_ = net::now_ms(); } }
+void OnlineWindow::tick_browser() {
+    if (settings_.relays.empty()) return;
+    use_relay(settings_.relay_index);
+    const uint64_t now = net::now_ms();
+    if (net::client().is_open() && (last_list_ms_ == 0 || now - last_list_ms_ >= 2000))
+        refresh_rooms();
+}
 
 void OnlineWindow::clear_selected_room() {
     selected_room_ = -1;

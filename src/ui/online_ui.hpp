@@ -43,6 +43,7 @@ public:
     void leave_room();
     void send_chat(const std::string& text);
     void refresh_rooms();
+    void tick_browser();
 
     void draw();          // the window (when open)
     float hold_progress = 0;  // the app: how far "hold Start" has got (Return to lobby at 1)
