@@ -38,6 +38,7 @@ public:
     bool save_relay(int edit_index, const std::string& name, const std::string& host, int port);
     bool remove_relay(int index);
     void join_room(int index);
+    void prepare_password_room(int index);
     void join_room_password(const std::string& password);
     void create_room(const std::string& name, const std::string& password);
     void leave_room();

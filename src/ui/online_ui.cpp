@@ -379,6 +379,15 @@ void OnlineWindow::join_room(int index) {
     else net::client().join(join_room_, net::player_name(), "", false);
 }
 
+void OnlineWindow::prepare_password_room(int index) {
+    const auto& rooms = net::client().rooms();
+    if (index < 0 || index >= int(rooms.size()) || !rooms[size_t(index)].locked) return;
+    selected_room_ = index;
+    selected_room_name_ = rooms[size_t(index)].name;
+    selected_room_host_ = rooms[size_t(index)].host;
+    join_room_ = rooms[size_t(index)].name;
+}
+
 void OnlineWindow::join_room_password(const std::string& password) {
     if (!join_room_.empty()) net::client().join(join_room_, net::player_name(), password, false);
 }
