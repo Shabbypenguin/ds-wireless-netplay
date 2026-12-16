@@ -1,6 +1,11 @@
 # Rollback netcode: plan
 
-Status: in progress. Delay-based lockstep (NETPLAY.md) stays the default and the fallback.
+Status: implemented in the engine and verified in headless tests. In this release rollback
+is **disabled**: delay-based lockstep (NETPLAY.md) is the shipped path, the Preferences
+control has been removed, and rollback is enabled only for tests via the headless environment
+variable `KQ9E_NET_ROLLBACK=1` (`tools/netplay-test.ps1 -Rollback`). Existing `settings.ini`
+values (`rollback = auto`) are ignored. The design and measurements below are the record of
+the engine feature.
 
 ## Goal
 
@@ -78,13 +83,16 @@ everyone agreed on and run forward again with the real inputs, within one displa
 
 ### R5. Settings
 
-- "Online rollback: Auto / Off" in Preferences, General (settings.ini `rollback = auto|off`). A group uses rollback only
-  if every player has it on. A PC that cannot keep up (saving over half a frame on average, or 3 rollbacks over 4
-  frames long in 10 s) stops guessing, settles the open guesses, turns rollback off for the session and says so in
-  chat; the next group uses the normal delay. Turning the setting off mid-group works the same way. The lobby only
-  shows which mode is in use.
+- **Current release:** there is no Preferences control. The desktop app forces rollback off,
+  the `settings.ini` loader ignores any legacy `rollback` key (`rollback = auto` included),
+  and the saver writes `rollback = off`. Rollback is enabled only in headless tests, via
+  `KQ9E_NET_ROLLBACK=1` (`tools/netplay-test.ps1 -Rollback` sets it for each instance).
+- **When enabled (tests):** a group uses rollback only if every player has it on. A PC that
+  cannot keep up (saving over half a frame on average, or 3 rollbacks over 4 frames long in
+  10 s) stops guessing, settles the open guesses, turns rollback off for the session and says
+  so in chat; the next group uses the normal delay. The lobby only shows which mode is in use.
 
-## Results so far (headless, Linux)
+## Results so far (headless tests, Linux; rollback remains test-only in this release)
 
 | Test | Guessed steps | Rollbacks | Desync checks | Differ |
 |---|---|---|---|---|

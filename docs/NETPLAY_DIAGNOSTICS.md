@@ -10,7 +10,7 @@ Both players need to do this, on their own PC, in the same session.
 1. Copy `netplay-log.bat` into the folder that holds `FourSwordsRecomp.exe`.
 2. Start the game by **double-clicking the .bat**, not the exe.
    A black window opens and stays open for as long as the game runs.
-3. Play exactly as you normally would: relay, rollback on, two players.
+3. Play exactly as you normally would: relay, two players.
 4. When the slowdown happens, keep playing a little longer, then close the game
    normally. The black window prints where the log went and closes after you press a key.
 5. Send that `netlog-<your-pc-name>.txt` file (the `.bat`'s own capture, written beside
@@ -21,7 +21,7 @@ Both players need to do this, on their own PC, in the same session.
 
 The game writes what the online layer is doing to stderr **and** into its own
 `logs/log-<pid>.txt` (in the `logs/` folder beside the executable): every relay step,
-hold, rollback decision and ping measurement, plus admitted delay, relay refusals,
+hold, netplay mode decision and ping measurement, plus admitted delay, relay refusals,
 transitions and the desync report. `logs/` keeps the last 10 `log-<pid>.txt` files
 (each capped at 2 MiB; the current run's file is never pruned) and `ntr-fatal.log`
 (truncated at start when oversized). Credential-style values and absolute paths in
@@ -50,4 +50,6 @@ by construction. The `.bat` captures stderr but filters out chat lines
   sending too - send every `logs/log-*.txt` if several instances ran. The `.bat`
   captures stderr, which double-clicking the exe throws away, and filters chat
   lines out of that capture; `logs/log-<pid>.txt` never contains chat.
-- Rollback must be ON in Preferences for the run to be useful.
+- Rollback is disabled in this release (there is no Preferences control): capture the run on
+  the delay-based path, exactly as you would normally play. Rollback itself is exercised only
+  by headless tests (`KQ9E_NET_ROLLBACK=1`, `tools/netplay-test.ps1 -Rollback`).

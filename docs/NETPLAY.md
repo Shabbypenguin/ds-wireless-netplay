@@ -40,8 +40,10 @@ replace the wireless layer, not the game:
 - **Every PC runs all four copies, only buttons are sent.** Every machine must then produce bit-identical results
   for the whole system, including things like the real-time clock; one difference breaks it with no way back.
 
-(Rollback, rejected above, was later implemented after all: an optional, group-latched mode built on
-savestates and re-simulation. See [ROLLBACK.md](ROLLBACK.md).)
+(Rollback, rejected above, was later implemented in the engine after all: a group-latched mode built on
+savestates and re-simulation. It is disabled in this release — there is no Preferences control — and is
+enabled only for headless tests (`KQ9E_NET_ROLLBACK=1`; `tools/netplay-test.ps1 -Rollback`). See
+[ROLLBACK.md](ROLLBACK.md).)
 
 ## 3. What is already known about the game
 

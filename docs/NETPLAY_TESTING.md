@@ -27,7 +27,9 @@ on a machine with no ROM.
 
 **Never reuse a previous run's output save.** Copy the pristine seed
 (`build/release/netplay-seed/save_P1.sav`) fresh for every run. Measured: with that seed, five
-consecutive 60 fps / 9,000-frame rollback warp runs all join and warp (PASS 5/5).
+consecutive 60 fps / 9,000-frame warp runs with rollback enabled in the test harness
+(`-Rollback`, i.e. `KQ9E_NET_ROLLBACK=1`; rollback is disabled in the desktop app) all join and
+warp (PASS 5/5).
 
 - **Do not run another diagnostic against the same save first.** A long render/state run
   against the save you are about to test will itself advance it and produce this exact failure.
