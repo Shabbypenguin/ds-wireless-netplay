@@ -13,7 +13,7 @@ namespace kq9e {
 
 struct OnlineSeat { int seat; std::string name; int ping_ms; bool host; bool is_you; int link; };
 struct OnlineRoom { std::string name; std::string host; int players; int max_players; bool locked; bool playing; };
-struct OnlineChatLine { std::string text; int kind; };
+struct OnlineChatLine { std::string who, text; bool system; };
 struct OnlineRelay { std::string name; std::string host; uint16_t port; };
 struct OnlineSnapshot {
     std::vector<OnlineRelay> relays; int relay_index; std::string relay_name; std::string relay_addr;

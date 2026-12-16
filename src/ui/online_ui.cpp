@@ -358,7 +358,7 @@ OnlineSnapshot OnlineWindow::snapshot() const {
     out.rollback_on = net::rollback_active();
     if (out.in_room) for (int s = 0; s < 4; ++s) if (c.seat_mask() & (1u << s))
         out.seats.push_back({s, c.seat_name(s), c.seat_ping(s), s == c.host_seat(), s == c.seat(), c.direct(s) ? 2 : 1});
-    for (const auto& l : net::chat_lines()) out.chat.push_back({l.system ? l.text : l.who + ": " + l.text, l.system ? 0 : 1});
+    for (const auto& l : net::chat_lines()) out.chat.push_back({l.who, l.text, l.system});
     return out;
 }
 
