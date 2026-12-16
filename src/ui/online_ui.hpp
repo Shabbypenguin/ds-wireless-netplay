@@ -4,11 +4,24 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "app_settings.hpp"
 #include "imgui.h"
 
 namespace kq9e {
+
+struct OnlineSeat { int seat; std::string name; int ping_ms; bool host; bool is_you; int link; };
+struct OnlineRoom { std::string name; std::string host; int players; int max_players; bool locked; bool playing; };
+struct OnlineChatLine { std::string text; int kind; };
+struct OnlineRelay { std::string name; std::string host; uint16_t port; };
+struct OnlineSnapshot {
+    std::vector<OnlineRelay> relays; int relay_index; std::string relay_name; std::string relay_addr;
+    bool relay_ok; bool relay_failed; std::string relay_error; int relay_ping_ms;
+    std::vector<OnlineRoom> rooms; std::string notice;
+    bool in_room; std::string room_name; std::vector<OnlineSeat> seats; std::vector<OnlineChatLine> chat;
+    bool is_host; bool group_started; int delay_frames; bool rollback_on;
+};
 
 class OnlineWindow {
 public:
@@ -19,6 +32,17 @@ public:
 
     bool open = false;
     void dev_scene(const char* scene);
+    OnlineSnapshot snapshot() const;
+    bool select_relay(int index);
+    bool add_relay(const std::string& name, const std::string& host, int port);
+    bool save_relay(int edit_index, const std::string& name, const std::string& host, int port);
+    bool remove_relay(int index);
+    void join_room(int index);
+    void join_room_password(const std::string& password);
+    void create_room(const std::string& name, const std::string& password);
+    void leave_room();
+    void send_chat(const std::string& text);
+    void refresh_rooms();
 
     void draw();          // the window (when open)
     float hold_progress = 0;  // the app: how far "hold Start" has got (Return to lobby at 1)
@@ -42,6 +66,7 @@ private:
     std::function<void(const std::string&)> notify_;
     int selected_room_ = -1;
     std::string selected_room_name_, selected_room_host_;
+    std::string notice_;
     std::string attempted_relay_;
     bool relay_open_failed_ = false;
     uint64_t last_list_ms_ = 0, opened_ms_ = 0;

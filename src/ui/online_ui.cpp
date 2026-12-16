@@ -305,6 +305,90 @@ void OnlineWindow::use_relay(int index) {
     last_list_ms_ = 0;
 }
 
+OnlineSnapshot OnlineWindow::snapshot() const {
+    OnlineSnapshot out{};
+    out.relays.reserve(settings_.relays.size());
+    for (const auto& r : settings_.relays) out.relays.push_back({r.name, r.host, r.port});
+    out.relay_index = settings_.relay_index;
+    if (!settings_.relays.empty()) {
+        const auto& r = settings_.relays[size_t(std::clamp(settings_.relay_index, 0, int(settings_.relays.size()) - 1))];
+        out.relay_name = r.name;
+        out.relay_addr = r.host + ":" + std::to_string(r.port);
+    }
+    const NetClient& c = net::client();
+    out.relay_ok = c.is_open();
+    out.relay_failed = relay_open_failed_;
+    out.relay_error = c.error();
+    out.relay_ping_ms = -1;
+    out.rooms.reserve(c.rooms().size());
+    for (const auto& r : c.rooms())
+        out.rooms.push_back({r.name, r.host, r.players, 4, r.locked, r.status == net::kRoomPlaying});
+    out.notice = !notice_.empty() ? notice_ : c.error();
+    out.in_room = c.joined() || c.reconnecting();
+    out.room_name = c.room();
+    out.is_host = c.seat() == c.host_seat();
+    out.group_started = net::group_active();
+    out.delay_frames = net::group_delay();
+    out.rollback_on = net::rollback_active();
+    if (out.in_room) for (int s = 0; s < 4; ++s) if (c.seat_mask() & (1u << s))
+        out.seats.push_back({s, c.seat_name(s), c.seat_ping(s), s == c.host_seat(), s == c.seat(), c.direct(s) ? 2 : 1});
+    for (const auto& l : net::chat_lines()) out.chat.push_back({l.system ? l.text : l.who + ": " + l.text, l.system ? 0 : 1});
+    return out;
+}
+
+bool OnlineWindow::select_relay(int index) {
+    if (index < 0 || index >= int(settings_.relays.size())) return false;
+    use_relay(index);
+    return true;
+}
+
+bool OnlineWindow::add_relay(const std::string& name, const std::string& host, int port) {
+    return save_relay(-1, name, host, port);
+}
+
+bool OnlineWindow::save_relay(int edit_index, const std::string& name, const std::string& host, int port) {
+    if (host.empty() || port < 1 || port > 65535 || edit_index < -1 ||
+        (edit_index >= 0 && edit_index >= int(settings_.relays.size()))) return false;
+    Settings::Relay r{name, host, uint16_t(port)};
+    if (edit_index >= 0) settings_.relays[size_t(edit_index)] = r;
+    else { settings_.relays.push_back(r); edit_index = int(settings_.relays.size()) - 1; }
+    save_();
+    net::client().close();
+    use_relay(edit_index);
+    return true;
+}
+
+bool OnlineWindow::remove_relay(int index) {
+    if (index < 0 || index >= int(settings_.relays.size()) || settings_.relays.size() <= 1) return false;
+    settings_.relays.erase(settings_.relays.begin() + index);
+    settings_.relay_index = 0;
+    save_();
+    net::client().close();
+    use_relay(0);
+    return true;
+}
+
+void OnlineWindow::join_room(int index) {
+    const auto& rooms = net::client().rooms();
+    if (index < 0 || index >= int(rooms.size()) || net::offline_wireless_active() || rooms[size_t(index)].players >= 4) return;
+    selected_room_ = index;
+    selected_room_name_ = rooms[size_t(index)].name;
+    selected_room_host_ = rooms[size_t(index)].host;
+    join_room_ = rooms[size_t(index)].name;
+    if (rooms[size_t(index)].locked) want_password_ = true;
+    else net::client().join(join_room_, net::player_name(), "", false);
+}
+
+void OnlineWindow::join_room_password(const std::string& password) {
+    if (!join_room_.empty()) net::client().join(join_room_, net::player_name(), password, false);
+}
+void OnlineWindow::create_room(const std::string& name, const std::string& password) {
+    if (!name.empty()) net::client().join(name, net::player_name(), password, true);
+}
+void OnlineWindow::leave_room() { net::client().leave(); }
+void OnlineWindow::send_chat(const std::string& text) { if (net::client().joined() && !text.empty()) net::send_chat(text); }
+void OnlineWindow::refresh_rooms() { if (net::client().is_open()) { net::client().request_rooms(); last_list_ms_ = net::now_ms(); } }
+
 void OnlineWindow::clear_selected_room() {
     selected_room_ = -1;
     selected_room_name_.clear();
