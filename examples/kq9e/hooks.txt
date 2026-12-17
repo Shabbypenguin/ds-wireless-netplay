@@ -1,0 +1,11 @@
+# Recompiler hooks for KQ9E (Four Swords Anniversary Edition): the netplay ones only.
+# Format: <module> <address> replace|before|instead <c_function>
+
+# Netplay research: WM_StepDataSharing, with optional extra latency (KQ9E_DS_EXTRA).
+main 02020564 instead kq9e_wm_step_datasharing  # WM_StepDataSharing
+main 02028944 instead kq9e_link_inputs_ready    # link: buttons for frame-2 in? (KQ9E_INPUT_DELAY)
+main 02029650 instead kq9e_link_take_inputs     # link: use buttons of frame-3 (KQ9E_INPUT_DELAY)
+main 0201a1dc instead kq9e_pxi_send_word       # PXI_SendWordByFifo (WM commands: tag 10)
+main 0201eedc before kq9e_wm_receive           # WmReceiveFifo (WM callbacks from the ARM7)
+main 020202d8 instead kq9e_wm_start_datasharing  # WM_StartDataSharing (online play: lockstep)
+main 02020518 instead kq9e_wm_end_datasharing    # WM_EndDataSharing
