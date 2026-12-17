@@ -1,0 +1,15 @@
+# Example Docker Compose service for the relay. Copy it, adjust the ports, and run: docker compose up -d
+services:
+  fsr-relay:
+    image: ghcr.io/shabbypenguin/fsr-relay:latest
+    container_name: fsr-relay
+    restart: unless-stopped
+    # The status page listens inside the container; publish it on 127.0.0.1 only and reach it through an SSH tunnel.
+    command: ["--port", "27400", "--status", "0.0.0.0:27401"]
+    ports:
+      - "27400:27400/udp"
+      - "127.0.0.1:27401:27401"
+    # Optional ban list (re-read when it changes):
+    # command: ["--port", "27400", "--status", "0.0.0.0:27401", "--bans", "/data/bans.txt"]
+    # volumes:
+    #   - ./bans.txt:/data/bans.txt:ro
